@@ -26,7 +26,7 @@ import struct
 from types import SimpleNamespace
 from unittest import mock
 
-from websocket._abnf import ABNF, frame_buffer
+from octowebsocket._abnf import ABNF, frame_buffer
 
 __all__ = [
     "SockMock",
@@ -162,7 +162,7 @@ class FakeClock:
 
 
 class FakeConn:
-    """Scripted stand-in for websocket._app.WebSocket: hands out frames
+    """Scripted stand-in for octowebsocket._app.WebSocket: hands out frames
     and exceptions from a script, records every call the app makes."""
 
     def __init__(self, *args, **kwargs):
@@ -269,7 +269,7 @@ class FakeLoop:
 class RunForeverHarness:
     """Drives WebSocketApp.run_forever() deterministically:
 
-    - patches websocket._app.WebSocket with a FakeConn subclass whose
+    - patches octowebsocket._app.WebSocket with a FakeConn subclass whose
       script (frames and exceptions) is set per connection;
     - makes Dispatcher.read synchronous: the read callback runs until it
       returns False;
@@ -287,8 +287,8 @@ class RunForeverHarness:
         self._stack = None
 
     def __enter__(self):
-        import websocket._app as app_mod
-        import websocket._dispatcher as dispatcher_mod
+        import octowebsocket._app as app_mod
+        import octowebsocket._dispatcher as dispatcher_mod
 
         harness = self
 

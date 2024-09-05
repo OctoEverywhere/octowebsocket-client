@@ -5,8 +5,8 @@ import io
 import logging
 import unittest
 
-import websocket
-import websocket._logging as logging_module
+import octowebsocket
+import octowebsocket._logging as logging_module
 
 
 class LoggingHelperTests(unittest.TestCase):
@@ -57,15 +57,15 @@ class LoggingHelperTests(unittest.TestCase):
 
 class WebSocketModuleTraceTests(unittest.TestCase):
     def tearDown(self):
-        websocket.enableTrace(False)
+        octowebsocket.enableTrace(False)
 
     def test_public_enable_trace_controls_logging(self):
         stream = io.StringIO()
         handler = logging.StreamHandler(stream)
 
-        websocket.enableTrace(True, handler=handler)
-        websocket.dump("public", "message")
-        websocket.trace("visible-trace")
+        octowebsocket.enableTrace(True, handler=handler)
+        octowebsocket.dump("public", "message")
+        octowebsocket.trace("visible-trace")
         handler.flush()
         logged = stream.getvalue()
         self.assertIn("public", logged)
@@ -74,9 +74,9 @@ class WebSocketModuleTraceTests(unittest.TestCase):
 
         stream.truncate(0)
         stream.seek(0)
-        websocket.enableTrace(False)
-        websocket.dump("hidden", "payload")
-        websocket.trace("not-logged")
+        octowebsocket.enableTrace(False)
+        octowebsocket.dump("hidden", "payload")
+        octowebsocket.trace("not-logged")
         handler.flush()
         self.assertEqual(stream.getvalue(), "")
 

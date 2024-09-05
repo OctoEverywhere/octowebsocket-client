@@ -6,8 +6,8 @@ import sys
 import unittest
 from unittest import mock
 
-from websocket._abnf import ABNF, continuous_frame, frame_buffer
-from websocket._exceptions import (
+from octowebsocket._abnf import ABNF, continuous_frame, frame_buffer
+from octowebsocket._exceptions import (
     WebSocketConnectionClosedException,
     WebSocketPayloadException,
     WebSocketProtocolException,
@@ -48,14 +48,14 @@ class ABNFTest(unittest.TestCase):
 
     def test_status_constants_exported(self):
         """Every STATUS_ constant in _abnf must be exported via __all__."""
-        import websocket
-        import websocket._abnf as abnf_mod
+        import octowebsocket
+        import octowebsocket._abnf as abnf_mod
 
         defined = {n for n in dir(abnf_mod) if n.startswith("STATUS_")}
         exported = {n for n in abnf_mod.__all__ if n.startswith("STATUS_")}
         self.assertSetEqual(exported, defined)
-        self.assertEqual(websocket.STATUS_SERVICE_RESTART, 1012)
-        self.assertEqual(websocket.STATUS_TRY_AGAIN_LATER, 1013)
+        self.assertEqual(octowebsocket.STATUS_SERVICE_RESTART, 1012)
+        self.assertEqual(octowebsocket.STATUS_TRY_AGAIN_LATER, 1013)
 
     def test_validate(self):
         a_invalid_ping = ABNF(0, 0, 0, 0, opcode=ABNF.OPCODE_PING)
@@ -308,7 +308,7 @@ class ABNFTest(unittest.TestCase):
 
 class AbnfPureUnitTests(unittest.TestCase):
     def test_mask_without_wsaccel(self):
-        import websocket._abnf as abnf_module
+        import octowebsocket._abnf as abnf_module
 
         mask_key = b"\x01\x02\x03\x04"
         data = b"\x05\x06\x07\x08\t"

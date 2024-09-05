@@ -9,22 +9,22 @@ import unittest
 from base64 import decodebytes as base64decode
 from unittest import mock
 
-import websocket as ws
-from websocket._abnf import ABNF
-from websocket._cookiejar import SimpleCookieJar
-from websocket.tests._fakes import HeaderSockMock, SockMock
-from websocket._exceptions import (
+import octowebsocket as ws
+from octowebsocket._abnf import ABNF
+from octowebsocket._cookiejar import SimpleCookieJar
+from octowebsocket.tests._fakes import HeaderSockMock, SockMock
+from octowebsocket._exceptions import (
     WebSocketBadStatusException,
     WebSocketAddressException,
     WebSocketException,
 )
-from websocket._handshake import CookieJar
-from websocket._handshake import _create_sec_websocket_key
-from websocket._handshake import _validate as _validate_header
-from websocket._handshake import _get_handshake_headers
-from websocket._handshake import handshake_response
-from websocket._http import read_headers
-from websocket._utils import validate_utf8
+from octowebsocket._handshake import CookieJar
+from octowebsocket._handshake import _create_sec_websocket_key
+from octowebsocket._handshake import _validate as _validate_header
+from octowebsocket._handshake import _get_handshake_headers
+from octowebsocket._handshake import handshake_response
+from octowebsocket._http import read_headers
+from octowebsocket._utils import validate_utf8
 
 """
 test_websocket.py
@@ -494,8 +494,8 @@ class HandshakeTest(unittest.TestCase):
         )
         cookie_jar = SimpleCookieJar()
         cookie_jar.add("existing=preserved; domain=example.com")
-        with mock.patch("websocket._handshake.CookieJar", cookie_jar), mock.patch(
-            "websocket._handshake._create_sec_websocket_key",
+        with mock.patch("octowebsocket._handshake.CookieJar", cookie_jar), mock.patch(
+            "octowebsocket._handshake._create_sec_websocket_key",
             return_value="c6b8hTg4EeGb2gQMztV1/g==",
         ), self.assertLogs("websocket", level="WARNING") as logs:
             websock = ws.create_connection("ws://example.com/", socket=sock)
@@ -512,7 +512,7 @@ class HandshakeTest(unittest.TestCase):
     def test_redirect_ignores_invalid_cookie(self):
         headers = {"location": "ws://example.com/", "set-cookie": "bad@name=value"}
         with mock.patch(
-            "websocket._handshake.CookieJar", SimpleCookieJar()
+            "octowebsocket._handshake.CookieJar", SimpleCookieJar()
         ), self.assertLogs("websocket", level="WARNING"):
             response = handshake_response(302, headers, None)
         self.assertEqual(response.status, 302)
@@ -552,8 +552,8 @@ class HandshakeTest(unittest.TestCase):
             b"Set-Cookie: session=1; Domain=example.com\r\n\r\n"
         )
         jar = SimpleCookieJar()
-        with mock.patch("websocket._handshake.CookieJar", jar), mock.patch(
-            "websocket._handshake._create_sec_websocket_key",
+        with mock.patch("octowebsocket._handshake.CookieJar", jar), mock.patch(
+            "octowebsocket._handshake._create_sec_websocket_key",
             return_value="c6b8hTg4EeGb2gQMztV1/g==",
         ):
             websock = ws.create_connection("ws://example.com/", socket=sock)
@@ -890,7 +890,7 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         for value, exc in cases:
             with self.subTest(timeout=value):
                 sock = ws.WebSocket()
-                with mock.patch("websocket._core.connect") as connect_mock:
+                with mock.patch("octowebsocket._core.connect") as connect_mock:
                     with self.assertRaises(exc):
                         sock.connect("ws://example.com", timeout=value)
                 connect_mock.assert_not_called()
@@ -903,7 +903,7 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         class FakeSSLSocket:
             pass
 
-        with mock.patch("websocket._core.ssl.SSLSocket", FakeSSLSocket):
+        with mock.patch("octowebsocket._core.ssl.SSLSocket", FakeSSLSocket):
             sock.sock = FakeSSLSocket()
             self.assertTrue(sock.is_ssl())
 
@@ -915,8 +915,8 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         frame = ABNF.create_frame("hi", ABNF.OPCODE_TEXT)
 
         with mock.patch(
-            "websocket._core.isEnabledForTrace", return_value=True
-        ), mock.patch("websocket._core.trace") as trace_mock:
+            "octowebsocket._core.isEnabledForTrace", return_value=True
+        ), mock.patch("octowebsocket._core.trace") as trace_mock:
             length = sock.send_frame(frame)
 
         self.assertGreater(length, 0)
@@ -938,9 +938,9 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         success_resp = handshake_response(101, {}, None)
 
         with mock.patch(
-            "websocket._core.connect", side_effect=fake_connect
+            "octowebsocket._core.connect", side_effect=fake_connect
         ) as connect_mock, mock.patch(
-            "websocket._core.handshake", side_effect=[redirect_resp, success_resp]
+            "octowebsocket._core.handshake", side_effect=[redirect_resp, success_resp]
         ) as handshake_mock:
             sock.connect("ws://origin", redirect_limit=1)
 
@@ -967,9 +967,9 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         success_resp = handshake_response(101, {}, None)
 
         with mock.patch(
-            "websocket._core.connect", side_effect=fake_connect
+            "octowebsocket._core.connect", side_effect=fake_connect
         ), mock.patch(
-            "websocket._core.handshake", side_effect=[redirect_resp, success_resp]
+            "octowebsocket._core.handshake", side_effect=[redirect_resp, success_resp]
         ) as handshake_mock:
             sock.connect(
                 "ws://origin",
@@ -1012,9 +1012,9 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         success_resp = handshake_response(101, {}, None)
 
         with mock.patch(
-            "websocket._core.connect", side_effect=fake_connect
+            "octowebsocket._core.connect", side_effect=fake_connect
         ), mock.patch(
-            "websocket._core.handshake", side_effect=[redirect_resp, success_resp]
+            "octowebsocket._core.handshake", side_effect=[redirect_resp, success_resp]
         ) as handshake_mock:
             sock.connect(
                 "ws://origin",
@@ -1046,9 +1046,9 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         success_resp = handshake_response(101, {}, None)
 
         with mock.patch(
-            "websocket._core.connect", side_effect=fake_connect
+            "octowebsocket._core.connect", side_effect=fake_connect
         ), mock.patch(
-            "websocket._core.handshake", side_effect=[redirect_resp, success_resp]
+            "octowebsocket._core.handshake", side_effect=[redirect_resp, success_resp]
         ) as handshake_mock:
             sock.connect(
                 "ws://origin",
@@ -1074,9 +1074,9 @@ class WebSocketCoreUnitTests(unittest.TestCase):
             return socket_mock, ("redirect", 80, "/")
 
         with mock.patch(
-            "websocket._core.connect", side_effect=fake_connect
+            "octowebsocket._core.connect", side_effect=fake_connect
         ) as connect_mock, mock.patch(
-            "websocket._core.handshake", return_value=redirect_resp
+            "octowebsocket._core.handshake", return_value=redirect_resp
         ):
             with self.assertRaisesRegex(
                 ws.WebSocketException, "Redirect limit exhausted"
@@ -1099,8 +1099,8 @@ class WebSocketCoreUnitTests(unittest.TestCase):
             return mock.Mock(), ("origin", 80, "/")
 
         with mock.patch(
-            "websocket._core.connect", side_effect=fake_connect
-        ), mock.patch("websocket._core.handshake", return_value=redirect_resp):
+            "octowebsocket._core.connect", side_effect=fake_connect
+        ), mock.patch("octowebsocket._core.handshake", return_value=redirect_resp):
             with self.assertRaisesRegex(
                 ws.WebSocketException, "Invalid redirect target 'https://redirect'"
             ):
@@ -1115,9 +1115,9 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         redirect_resp = handshake_response(302, {"location": "ws://redirect/"}, None)
 
         with mock.patch(
-            "websocket._core.connect", return_value=(first_socket, ("origin", 443, "/"))
+            "octowebsocket._core.connect", return_value=(first_socket, ("origin", 443, "/"))
         ) as connect_mock, mock.patch(
-            "websocket._core.handshake", return_value=redirect_resp
+            "octowebsocket._core.handshake", return_value=redirect_resp
         ):
             with self.assertRaisesRegex(ws.WebSocketException, "downgrade"):
                 sock.connect("wss://origin/", redirect_limit=2)
@@ -1137,8 +1137,8 @@ class WebSocketCoreUnitTests(unittest.TestCase):
             302, {"location": "ws://loc-user:loc-pw@redirect:8080/p?t=LOCTOKEN"}, None
         )
         with mock.patch(
-            "websocket._core.connect", return_value=(mock.Mock(), ("origin", 8443, "/"))
-        ), mock.patch("websocket._core.handshake", return_value=redirect_resp):
+            "octowebsocket._core.connect", return_value=(mock.Mock(), ("origin", 8443, "/"))
+        ), mock.patch("octowebsocket._core.handshake", return_value=redirect_resp):
             with self.assertRaises(ws.WebSocketException) as cm:
                 sock.connect(
                     "wss://svc-user:Pa55w0rd@origin:8443/stream?access_token=SECRET",
@@ -1167,9 +1167,9 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         success_resp = handshake_response(101, {}, None)
 
         with mock.patch(
-            "websocket._core.connect", side_effect=lambda *a: connect_results.pop(0)
+            "octowebsocket._core.connect", side_effect=lambda *a: connect_results.pop(0)
         ) as connect_mock, mock.patch(
-            "websocket._core.handshake", side_effect=[redirect_resp, success_resp]
+            "octowebsocket._core.handshake", side_effect=[redirect_resp, success_resp]
         ):
             sock.connect("ws://origin/", redirect_limit=2)
 
@@ -1187,8 +1187,8 @@ class WebSocketCoreUnitTests(unittest.TestCase):
             return mock.Mock(), ("origin", 80, "/")
 
         with mock.patch(
-            "websocket._core.connect", side_effect=fake_connect
-        ), mock.patch("websocket._core.handshake", return_value=redirect_resp):
+            "octowebsocket._core.connect", side_effect=fake_connect
+        ), mock.patch("octowebsocket._core.handshake", return_value=redirect_resp):
             with self.assertRaisesRegex(ws.WebSocketException, "Location"):
                 sock.connect("ws://origin", redirect_limit=2)
 

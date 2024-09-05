@@ -5,8 +5,8 @@ from unittest.mock import Mock, patch, MagicMock
 import threading
 import time
 
-import websocket
-from websocket._dispatcher import (
+import octowebsocket
+from octowebsocket._dispatcher import (
     Dispatcher,
     DispatcherBase,
     SSLDispatcher,
@@ -129,7 +129,7 @@ class DispatcherTest(unittest.TestCase):
         mock_sock = Mock()
         test_data = b"test data"
 
-        with patch("websocket._dispatcher.send") as mock_send:
+        with patch("octowebsocket._dispatcher.send") as mock_send:
             mock_send.return_value = len(test_data)
             result = dispatcher.send(mock_sock, test_data)
 
@@ -332,7 +332,7 @@ class DispatcherTest(unittest.TestCase):
         mock_sock = Mock()
         test_data = b"test data"
 
-        with patch("websocket._dispatcher.send") as mock_send:
+        with patch("octowebsocket._dispatcher.send") as mock_send:
             result = wrapped.send(mock_sock, test_data)
 
             # Should delegate to dispatcher.buffwrite
@@ -357,7 +357,7 @@ class DispatcherTest(unittest.TestCase):
         self.assertIsNone(wrapped.handleDisconnect)
 
         mock_sock = Mock()
-        with patch("websocket._dispatcher.send"):
+        with patch("octowebsocket._dispatcher.send"):
             result = wrapped.send(mock_sock, b"data")
 
         call = mock_dispatcher.buffwrite_calls[0]

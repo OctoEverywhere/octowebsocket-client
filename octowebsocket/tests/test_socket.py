@@ -5,15 +5,15 @@ import unittest
 from unittest.mock import Mock, patch, MagicMock
 import time
 
-from websocket._socket import recv, recv_line, send, DEFAULT_SOCKET_OPTION
-from websocket.tests._fakes import FakeSelector
-from websocket._ssl_compat import (
+from octowebsocket._socket import recv, recv_line, send, DEFAULT_SOCKET_OPTION
+from octowebsocket.tests._fakes import FakeSelector
+from octowebsocket._ssl_compat import (
     SSLError,
     SSLEOFError,
     SSLWantWriteError,
     SSLWantReadError,
 )
-from websocket._exceptions import (
+from octowebsocket._exceptions import (
     WebSocketTimeoutException,
     WebSocketException,
     WebSocketConnectionClosedException,
@@ -165,7 +165,7 @@ class SocketTest(unittest.TestCase):
         # Mock recv to return one character at a time
         recv_calls = [b"H", b"e", b"l", b"l", b"o", b"\n"]
 
-        with patch("websocket._socket.recv", side_effect=recv_calls) as mock_recv:
+        with patch("octowebsocket._socket.recv", side_effect=recv_calls) as mock_recv:
             result = recv_line(mock_sock)
 
             self.assertEqual(result, b"Hello\n")
@@ -175,8 +175,8 @@ class SocketTest(unittest.TestCase):
         """An unterminated line beyond MAX_LINE_BYTES raises instead of
         buffering indefinitely (N33)."""
         mock_sock = Mock()
-        with patch("websocket._socket.MAX_LINE_BYTES", 16):
-            with patch("websocket._socket.recv", side_effect=[b"A"] * 100):
+        with patch("octowebsocket._socket.MAX_LINE_BYTES", 16):
+            with patch("octowebsocket._socket.recv", side_effect=[b"A"] * 100):
                 with self.assertRaises(WebSocketException) as cm:
                     recv_line(mock_sock)
         self.assertIn("exceeds 16 bytes", str(cm.exception))
@@ -185,8 +185,8 @@ class SocketTest(unittest.TestCase):
         """A line of exactly MAX_LINE_BYTES plus newline is accepted."""
         mock_sock = Mock()
         feed = [bytes([ord("a") + (i % 26)]) for i in range(16)] + [b"\n"]
-        with patch("websocket._socket.MAX_LINE_BYTES", 16):
-            with patch("websocket._socket.recv", side_effect=feed):
+        with patch("octowebsocket._socket.MAX_LINE_BYTES", 16):
+            with patch("octowebsocket._socket.recv", side_effect=feed):
                 result = recv_line(mock_sock)
         self.assertEqual(len(result), 17)
         self.assertTrue(result.endswith(b"\n"))

@@ -29,7 +29,7 @@ import time
 import zlib
 from urllib.parse import urlparse
 
-import websocket
+import octowebsocket
 
 try:
     import readline  # noqa: F401
@@ -37,7 +37,7 @@ except ImportError:
     pass
 
 
-OPCODE_DATA = (websocket.ABNF.OPCODE_TEXT, websocket.ABNF.OPCODE_BINARY)
+OPCODE_DATA = (octowebsocket.ABNF.OPCODE_TEXT, octowebsocket.ABNF.OPCODE_BINARY)
 
 
 class VAction(argparse.Action):
@@ -127,7 +127,7 @@ def main() -> None:
     start_time = time.time()
     args = parse_args()
     if args.verbose > 1:
-        websocket.enableTrace(True)
+        octowebsocket.enableTrace(True)
     options = {}
     if args.proxy:
         p = urlparse(args.proxy)
@@ -142,7 +142,7 @@ def main() -> None:
         opts = {"cert_reqs": ssl.CERT_NONE, "check_hostname": False}
     if args.headers:
         options["header"] = list(map(str.strip, args.headers.split(",")))
-    ws = websocket.create_connection(args.url, sslopt=opts, **options)
+    ws = octowebsocket.create_connection(args.url, sslopt=opts, **options)
     if args.raw:
         console = NonInteractive()
     else:
@@ -152,14 +152,14 @@ def main() -> None:
     def recv() -> tuple:
         try:
             frame = ws.recv_frame()
-        except websocket.WebSocketException:
-            return websocket.ABNF.OPCODE_CLOSE, ""
+        except octowebsocket.WebSocketException:
+            return octowebsocket.ABNF.OPCODE_CLOSE, ""
         if frame.opcode in OPCODE_DATA:
             return frame.opcode, frame.data
-        elif frame.opcode == websocket.ABNF.OPCODE_CLOSE:
+        elif frame.opcode == octowebsocket.ABNF.OPCODE_CLOSE:
             ws.send_close()
             return frame.opcode, ""
-        elif frame.opcode == websocket.ABNF.OPCODE_PING:
+        elif frame.opcode == octowebsocket.ABNF.OPCODE_PING:
             ws.pong(frame.data)
             return frame.opcode, frame.data
 
@@ -169,7 +169,7 @@ def main() -> None:
         while True:
             opcode, data = recv()
             msg = None
-            if opcode == websocket.ABNF.OPCODE_TEXT and isinstance(data, bytes):
+            if opcode == octowebsocket.ABNF.OPCODE_TEXT and isinstance(data, bytes):
                 data = str(data, "utf-8")
             if (
                 isinstance(data, bytes) and len(data) > 2 and data[:2] == b"\037\213"
@@ -190,7 +190,7 @@ def main() -> None:
                 data = repr(data)
 
             if args.verbose:
-                msg = f"{websocket.ABNF.OPCODE_MAP.get(opcode)}: {data}"
+                msg = f"{octowebsocket.ABNF.OPCODE_MAP.get(opcode)}: {data}"
             else:
                 msg = data
 
@@ -200,7 +200,7 @@ def main() -> None:
                 else:
                     console.write(msg)
 
-            if opcode == websocket.ABNF.OPCODE_CLOSE:
+            if opcode == octowebsocket.ABNF.OPCODE_CLOSE:
                 break
 
     thread = threading.Thread(target=recv_ws)

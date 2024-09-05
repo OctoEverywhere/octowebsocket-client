@@ -26,7 +26,7 @@ limitations under the License.
 class SSLCompatTest(unittest.TestCase):
     def test_ssl_available(self):
         """Test that SSL is available in normal conditions"""
-        import websocket._ssl_compat as ssl_compat
+        import octowebsocket._ssl_compat as ssl_compat
 
         # In normal conditions, SSL should be available
         self.assertTrue(ssl_compat.HAVE_SSL)
@@ -41,8 +41,8 @@ class SSLCompatTest(unittest.TestCase):
     def test_ssl_not_available(self):
         """Test fallback behavior when SSL is not available"""
         # Remove ssl_compat from modules to force reimport
-        if "websocket._ssl_compat" in sys.modules:
-            del sys.modules["websocket._ssl_compat"]
+        if "octowebsocket._ssl_compat" in sys.modules:
+            del sys.modules["octowebsocket._ssl_compat"]
 
         # Mock the ssl module to not be available
         import builtins
@@ -55,7 +55,7 @@ class SSLCompatTest(unittest.TestCase):
             return original_import(name, *args, **kwargs)
 
         with patch("builtins.__import__", side_effect=mock_import):
-            import websocket._ssl_compat as ssl_compat
+            import octowebsocket._ssl_compat as ssl_compat
 
             # SSL should not be available
             self.assertFalse(ssl_compat.HAVE_SSL)
@@ -84,8 +84,8 @@ class SSLCompatTest(unittest.TestCase):
     def tearDown(self):
         """Clean up after tests"""
         # Ensure ssl_compat is reimported fresh for next test
-        if "websocket._ssl_compat" in sys.modules:
-            del sys.modules["websocket._ssl_compat"]
+        if "octowebsocket._ssl_compat" in sys.modules:
+            del sys.modules["octowebsocket._ssl_compat"]
 
 
 if __name__ == "__main__":

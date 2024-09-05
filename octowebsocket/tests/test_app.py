@@ -9,8 +9,8 @@ import threading
 import unittest
 from unittest import mock
 
-import websocket as ws
-from websocket._abnf import ABNF
+import octowebsocket as ws
+from octowebsocket._abnf import ABNF
 
 """
 test_app.py
@@ -328,7 +328,7 @@ class WebSocketAppTest(unittest.TestCase):
         app = ws.WebSocketApp("ws://example.com", on_close=on_close, on_error=on_error)
         fake_dispatcher = FakeDispatcher(app)
 
-        with mock.patch("websocket._app.WebSocket", FakeWebSocket):
+        with mock.patch("octowebsocket._app.WebSocket", FakeWebSocket):
             with mock.patch.object(
                 ws.WebSocketApp, "create_dispatcher", return_value=fake_dispatcher
             ):
@@ -384,7 +384,7 @@ class WebSocketAppTest(unittest.TestCase):
         app = ws.WebSocketApp("ws://example.com", on_close=on_close, on_error=on_error)
         fake_dispatcher = FakeDispatcher(app)
 
-        with mock.patch("websocket._app.WebSocket", FakeWebSocket):
+        with mock.patch("octowebsocket._app.WebSocket", FakeWebSocket):
             with mock.patch.object(
                 ws.WebSocketApp, "create_dispatcher", return_value=fake_dispatcher
             ):
@@ -443,7 +443,7 @@ class WebSocketAppTest(unittest.TestCase):
 
         app = ws.WebSocketApp("ws://example.com", on_close=on_close, on_error=on_error)
 
-        with mock.patch("websocket._app.WebSocket", FakeWebSocket):
+        with mock.patch("octowebsocket._app.WebSocket", FakeWebSocket):
             with mock.patch.object(
                 ws.WebSocketApp, "create_dispatcher", return_value=dispatcher_wrapper
             ):
@@ -505,7 +505,7 @@ class WebSocketAppTest(unittest.TestCase):
 
         app = ws.WebSocketApp("ws://example.com", on_close=on_close, on_error=on_error)
 
-        with mock.patch("websocket._app.WebSocket", FakeWebSocket):
+        with mock.patch("octowebsocket._app.WebSocket", FakeWebSocket):
             with mock.patch.object(
                 ws.WebSocketApp, "create_dispatcher", fake_create_dispatcher
             ):
@@ -571,7 +571,7 @@ class WebSocketAppTest(unittest.TestCase):
         )
         fake_dispatcher = FakeDispatcher(app)
 
-        with mock.patch("websocket._app.WebSocket", FakeWebSocket):
+        with mock.patch("octowebsocket._app.WebSocket", FakeWebSocket):
             with mock.patch.object(
                 ws.WebSocketApp, "create_dispatcher", return_value=fake_dispatcher
             ):
@@ -894,12 +894,12 @@ class WebSocketAppUnitTests(unittest.TestCase):
                     )
 
                     with (
-                        mock.patch("websocket._app.WebSocket", return_value=sock),
+                        mock.patch("octowebsocket._app.WebSocket", return_value=sock),
                         mock.patch(
-                            "websocket._app.Dispatcher.read", side_effect=read_once
+                            "octowebsocket._app.Dispatcher.read", side_effect=read_once
                         ),
                         mock.patch(
-                            "websocket._app.threading.Thread", return_value=ping_thread
+                            "octowebsocket._app.threading.Thread", return_value=ping_thread
                         ),
                     ):
                         with self.assertRaises(KeyboardInterrupt) as caught:
@@ -934,9 +934,9 @@ class WebSocketAppUnitTests(unittest.TestCase):
                 dispatcher.timeout.side_effect = interrupt
 
                 with (
-                    mock.patch("websocket._app.WebSocket", return_value=sock),
+                    mock.patch("octowebsocket._app.WebSocket", return_value=sock),
                     mock.patch(
-                        "websocket._dispatcher.time.sleep", side_effect=interrupt
+                        "octowebsocket._dispatcher.time.sleep", side_effect=interrupt
                     ) as sleep,
                 ):
                     with self.assertRaises(KeyboardInterrupt) as caught:
@@ -962,7 +962,7 @@ class WebSocketAppUnitTests(unittest.TestCase):
         dispatcher = mock.Mock()
         dispatcher.signal.side_effect = interrupt
 
-        with mock.patch("websocket._app.WebSocket") as socket_class:
+        with mock.patch("octowebsocket._app.WebSocket") as socket_class:
             with self.assertRaises(KeyboardInterrupt) as caught:
                 app.run_forever(dispatcher=dispatcher)
 
@@ -983,7 +983,7 @@ class WebSocketAppUnitTests(unittest.TestCase):
                 error = RuntimeError("connection failed")
                 sock.connect.side_effect = error
 
-                with mock.patch("websocket._app.WebSocket", return_value=sock):
+                with mock.patch("octowebsocket._app.WebSocket", return_value=sock):
                     result = app.run_forever(
                         dispatcher=mock.Mock() if custom_dispatcher else None,
                         reconnect=0,
@@ -1014,8 +1014,8 @@ class WebSocketAppUnitTests(unittest.TestCase):
                 dispatcher = mock.Mock()
                 dispatcher.read.side_effect = read_once
                 with (
-                    mock.patch("websocket._app.WebSocket", return_value=sock),
-                    mock.patch("websocket._app.Dispatcher.read", side_effect=read_once),
+                    mock.patch("octowebsocket._app.WebSocket", return_value=sock),
+                    mock.patch("octowebsocket._app.Dispatcher.read", side_effect=read_once),
                 ):
                     result = app.run_forever(
                         dispatcher=dispatcher if custom_dispatcher else None,
@@ -1036,7 +1036,7 @@ class WebSocketAppUnitTests(unittest.TestCase):
                 exit_error = SystemExit(2)
                 sock.connect.side_effect = exit_error
 
-                with mock.patch("websocket._app.WebSocket", return_value=sock):
+                with mock.patch("octowebsocket._app.WebSocket", return_value=sock):
                     with self.assertRaises(SystemExit) as caught:
                         app.run_forever(
                             dispatcher=mock.Mock() if custom_dispatcher else None,
@@ -1098,8 +1098,8 @@ class WebSocketAppUnitTests(unittest.TestCase):
 
         app = ws.WebSocketApp("ws://example.com", on_close=on_close)
 
-        with mock.patch("websocket._app.WebSocket", FakeWebSocket):
-            with mock.patch("websocket._app.Dispatcher.read", new=fake_read):
+        with mock.patch("octowebsocket._app.WebSocket", FakeWebSocket):
+            with mock.patch("octowebsocket._app.Dispatcher.read", new=fake_read):
                 app.run_forever()
 
         self.assertEqual(close_results, [(1000, "peer-goodbye")])

@@ -24,19 +24,19 @@ VERSION = "1.10.0"
 
 install_requires: list[str] = []
 setup(
-    name="websocket-client",
+    name="octowebsocket-client",
     version=VERSION,
-    description="WebSocket client for Python with low level API options",
+    description="WebSocket client for Python with low level API options for OctoEverywhere.com and Homeway.io",
     long_description=Path("README.md").read_text(encoding="utf-8"),
     long_description_content_type="text/markdown",
     author="liris",
     author_email="liris.pp@gmail.com",
-    maintainer="engn33r",
-    maintainer_email="websocket.client@proton.me",
+    maintainer="quinndamerell",
+    maintainer_email="support@octoeverywhere.com",
     license="Apache-2.0",
-    url="https://github.com/websocket-client/websocket-client",
-    download_url="https://github.com/websocket-client/websocket-client/releases",
-    python_requires=">=3.10",
+    url="https://github.com/OctoEverywhere/octowebsocket-client.git",
+    download_url="https://github.com/OctoEverywhere/octowebsocket-client/releases",
+    python_requires=">=3.7",
     extras_require={
         "test": ["pytest", "websockets"],
         "optional": ["python-socks", "wsaccel"],
@@ -45,6 +45,9 @@ setup(
     classifiers=[
         "Development Status :: 5 - Production/Stable",
         "Programming Language :: Python :: 3",
+        "Programming Language :: Python :: 3.7",
+        "Programming Language :: Python :: 3.8",
+        "Programming Language :: Python :: 3.9",
         "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
@@ -59,15 +62,15 @@ setup(
     ],
     project_urls={
         "Documentation": "https://websocket-client.readthedocs.io/",
-        "Source": "https://github.com/websocket-client/websocket-client/",
+        "Source": "https://github.com/OctoEverywhere/octowebsocket-client",
     },
-    keywords="websockets client",
+    keywords="octoeverywhere homeway",
     entry_points={
         "console_scripts": [
-            "wsdump=websocket._wsdump:main",
+            "wsdump=octowebsocket._wsdump:main",
         ],
     },
     install_requires=install_requires,
     packages=find_packages(),
-    package_data={"websocket.tests": ["data/*.txt"]},
+    package_data={"octowebsocket.tests": ["data/*.txt"]},
 )

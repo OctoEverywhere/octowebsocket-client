@@ -8,14 +8,14 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import websocket
-from websocket._exceptions import (
+import octowebsocket
+from octowebsocket._exceptions import (
     WebSocketAddressException,
     WebSocketBadStatusException,
     WebSocketProxyException,
     WebSocketException,
 )
-from websocket._http import (
+from octowebsocket._http import (
     _get_addrinfo_list,
     _start_proxied_socket,
     _tunnel,
@@ -25,7 +25,7 @@ from websocket._http import (
     read_headers,
     HAVE_PYTHON_SOCKS,
 )
-from websocket.tests._fakes import HeaderSockMock, OptsList, SockMock
+from octowebsocket.tests._fakes import HeaderSockMock, OptsList, SockMock
 
 """
 test_http.py
@@ -49,7 +49,7 @@ limitations under the License.
 try:
     from python_socks._errors import ProxyConnectionError, ProxyError, ProxyTimeoutError
 except:
-    from websocket._http import ProxyConnectionError, ProxyError, ProxyTimeoutError
+    from octowebsocket._http import ProxyConnectionError, ProxyError, ProxyTimeoutError
 
 # Skip test to access the internet unless TEST_WITH_INTERNET == 1
 TEST_WITH_INTERNET = os.environ.get("TEST_WITH_INTERNET", "0") == "1"
@@ -123,7 +123,7 @@ class HttpTest(unittest.TestCase):
     def test_get_resp_headers_invalid_content_length(self):
         """A non-numeric Content-Length on an error response surfaces as
         WebSocketException, not raw ValueError."""
-        from websocket._handshake import _get_resp_headers
+        from octowebsocket._handshake import _get_resp_headers
 
         sock = SockMock()
         sock.add_packet(b"HTTP/1.1 400 Bad Request\r\nContent-Length: abc\r\n\r\n")
@@ -139,7 +139,7 @@ class HttpTest(unittest.TestCase):
             b"HTTP/1.1 101 Switching Protocols\r\nX-Long: " + b"a" * 200 + b"\r\n\r\n"
         )
 
-        with mock.patch("websocket._http.MAX_HEADER_BYTES", 64):
+        with mock.patch("octowebsocket._http.MAX_HEADER_BYTES", 64):
             with self.assertRaises(WebSocketException) as cm:
                 read_headers(sock)
         self.assertEqual(str(cm.exception), "Response headers too large")
@@ -156,7 +156,7 @@ class HttpTest(unittest.TestCase):
     def test_get_resp_headers_error_body_truncated(self):
         """An oversized declared error body is capped, not fully buffered
         (N13 cap; N33 defect class)."""
-        from websocket._handshake import _get_resp_headers
+        from octowebsocket._handshake import _get_resp_headers
 
         sock = SockMock()
         sock.add_packet(
@@ -164,7 +164,7 @@ class HttpTest(unittest.TestCase):
             b"Content-Length: 200\r\n"
             b"\r\n" + b"B" * 200
         )
-        with mock.patch("websocket._handshake.MAX_ERROR_BODY_BYTES", 64):
+        with mock.patch("octowebsocket._handshake.MAX_ERROR_BODY_BYTES", 64):
             with self.assertRaises(WebSocketBadStatusException) as cm:
                 _get_resp_headers(sock, success_statuses=(101,))
         self.assertIn("(body truncated)", str(cm.exception))
@@ -303,10 +303,10 @@ class HttpTest(unittest.TestCase):
 
         proxy_types = SimpleNamespace(SOCKS4="socks4", SOCKS5="socks5")
 
-        with mock.patch("websocket._http.HAVE_PYTHON_SOCKS", True), mock.patch.object(
-            websocket._http, "ProxyType", proxy_types
-        ), mock.patch("websocket._http.Proxy", create=True) as proxy_cls, mock.patch(
-            "websocket._http._ssl_socket", return_value=ssl_wrapped_socket
+        with mock.patch("octowebsocket._http.HAVE_PYTHON_SOCKS", True), mock.patch.object(
+            octowebsocket._http, "ProxyType", proxy_types
+        ), mock.patch("octowebsocket._http.Proxy", create=True) as proxy_cls, mock.patch(
+            "octowebsocket._http._ssl_socket", return_value=ssl_wrapped_socket
         ) as ssl_socket:
             proxy_cls.create.return_value = proxy_instance
             sock, addr = _start_proxied_socket(
@@ -324,8 +324,8 @@ class HttpTest(unittest.TestCase):
         ssl_wrapped_socket.close.assert_not_called()
 
         fake_sock = mock.Mock()
-        with mock.patch("websocket._http.send") as send_mock, mock.patch(
-            "websocket._http.read_headers", return_value=(200, {}, "OK")
+        with mock.patch("octowebsocket._http.send") as send_mock, mock.patch(
+            "octowebsocket._http.read_headers", return_value=(200, {}, "OK")
         ):
             returned = _tunnel(fake_sock, "endpoint", 9000, ("demo", "secret"))
 
@@ -347,11 +347,11 @@ class HttpTest(unittest.TestCase):
                     proxy_type=proxy_type,
                 )
                 with mock.patch(
-                    "websocket._http.HAVE_PYTHON_SOCKS", True
+                    "octowebsocket._http.HAVE_PYTHON_SOCKS", True
                 ), mock.patch.object(
-                    websocket._http, "ProxyType", proxy_types
+                    octowebsocket._http, "ProxyType", proxy_types
                 ), mock.patch(
-                    "websocket._http.Proxy", create=True
+                    "octowebsocket._http.Proxy", create=True
                 ) as proxy_cls:
                     proxy_cls.create.return_value.connect.return_value = client
                     with self.assertRaisesRegex(WebSocketException, "check_hostname"):
@@ -364,10 +364,10 @@ class HttpTest(unittest.TestCase):
         )
         proxied_socket = mock.Mock()
         proxy_types = SimpleNamespace(SOCKS4="socks4", SOCKS5="socks5")
-        with mock.patch("websocket._http.HAVE_PYTHON_SOCKS", True), mock.patch.object(
-            websocket._http, "ProxyType", proxy_types
-        ), mock.patch("websocket._http.Proxy", create=True) as proxy_cls, mock.patch(
-            "websocket._http.HAVE_SSL", False
+        with mock.patch("octowebsocket._http.HAVE_PYTHON_SOCKS", True), mock.patch.object(
+            octowebsocket._http, "ProxyType", proxy_types
+        ), mock.patch("octowebsocket._http.Proxy", create=True) as proxy_cls, mock.patch(
+            "octowebsocket._http.HAVE_SSL", False
         ):
             proxy_cls.create.return_value.connect.return_value = proxied_socket
             with self.assertRaisesRegex(WebSocketException, "SSL not available"):
@@ -407,12 +407,12 @@ class HttpTest(unittest.TestCase):
                         ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA",
             "ecdh_curve": "prime256v1",
         }
-        ws_ssl1 = websocket.WebSocket(sslopt=ssloptions)
+        ws_ssl1 = octowebsocket.WebSocket(sslopt=ssloptions)
         ws_ssl1.connect("wss://api.bitfinex.com/ws/2")
         ws_ssl1.send("Hello")
         ws_ssl1.close()
 
-        ws_ssl2 = websocket.WebSocket(sslopt={"check_hostname": True})
+        ws_ssl2 = octowebsocket.WebSocket(sslopt={"check_hostname": True})
         ws_ssl2.connect("wss://api.bitfinex.com/ws/2")
         ws_ssl2.close()
 
@@ -476,7 +476,7 @@ class HttpPureUnitTests(unittest.TestCase):
         )
 
         with mock.patch(
-            "websocket._http.socket.getaddrinfo", return_value=[("addr",)]
+            "octowebsocket._http.socket.getaddrinfo", return_value=[("addr",)]
         ) as mocked_getaddrinfo:
             addrinfo, need_tunnel, auth = _get_addrinfo_list(
                 "realhost.example", 443, True, proxy
@@ -493,7 +493,7 @@ class HttpPureUnitTests(unittest.TestCase):
         proxy = proxy_info()
 
         with mock.patch(
-            "websocket._http.socket.getaddrinfo", side_effect=socket.gaierror("boom")
+            "octowebsocket._http.socket.getaddrinfo", side_effect=socket.gaierror("boom")
         ):
             with self.assertRaises(WebSocketAddressException):
                 _get_addrinfo_list("example.com", 80, False, proxy)
@@ -503,7 +503,7 @@ class HttpPureUnitTests(unittest.TestCase):
         sslopt = {"cert_reqs": ssl.CERT_REQUIRED, "ca_certs": "/does/not/exist"}
 
         with mock.patch(
-            "websocket._http.ssl.SSLContext.load_verify_locations",
+            "octowebsocket._http.ssl.SSLContext.load_verify_locations",
             side_effect=FileNotFoundError("missing"),
         ):
             with self.assertRaises(WebSocketException) as ctx:
@@ -517,7 +517,7 @@ class HttpPureUnitTests(unittest.TestCase):
         options.sslopt = {"cert_reqs": ssl.CERT_REQUIRED}
         plain = mock.Mock(spec=socket.socket)
         tls = mock.Mock(spec=ssl.SSLSocket)
-        with mock.patch("websocket._http._ssl_socket", return_value=tls) as ssl_socket:
+        with mock.patch("octowebsocket._http._ssl_socket", return_value=tls) as ssl_socket:
             sock, addr = connect("wss://example.com/chat", options, proxy_info(), plain)
             self.assertIs(sock, tls)
             self.assertEqual(addr, ("example.com", 443, "/chat"))
@@ -537,15 +537,15 @@ class HttpPureUnitTests(unittest.TestCase):
         )
         options = SimpleNamespace(sslopt={})
 
-        with mock.patch("websocket._http.HAVE_PYTHON_SOCKS", False):
+        with mock.patch("octowebsocket._http.HAVE_PYTHON_SOCKS", False):
             with self.assertRaises(WebSocketException):
                 _start_proxied_socket("wss://example.com", options, proxy)
 
     def test_tunnel_raises_for_non_200(self):
         fake_socket = object()
 
-        with mock.patch("websocket._http.send") as send_mock, mock.patch(
-            "websocket._http.read_headers", return_value=(403, {}, "Forbidden")
+        with mock.patch("octowebsocket._http.send") as send_mock, mock.patch(
+            "octowebsocket._http.read_headers", return_value=(403, {}, "Forbidden")
         ):
             with self.assertRaises(WebSocketProxyException):
                 _tunnel(fake_socket, "example.com", 443, ("user", "pass"))

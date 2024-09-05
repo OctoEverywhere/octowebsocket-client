@@ -26,7 +26,7 @@ limitations under the License.
 class UtilsTest(unittest.TestCase):
     def test_nolock(self):
         """Test NoLock context manager"""
-        from websocket._utils import NoLock
+        from octowebsocket._utils import NoLock
 
         lock = NoLock()
 
@@ -41,7 +41,7 @@ class UtilsTest(unittest.TestCase):
     def test_utf8_validation_with_wsaccel(self):
         """Test UTF-8 validation when wsaccel is available"""
         # Import normally (wsaccel should be available in test environment)
-        from websocket._utils import validate_utf8
+        from octowebsocket._utils import validate_utf8
 
         # Test valid UTF-8 strings (convert to bytes for wsaccel)
         self.assertTrue(validate_utf8("Hello, World!".encode("utf-8")))
@@ -56,8 +56,8 @@ class UtilsTest(unittest.TestCase):
     def test_utf8_validation_fallback(self):
         """Test UTF-8 validation fallback when wsaccel is not available"""
         # Remove _utils from modules to force reimport
-        if "websocket._utils" in sys.modules:
-            del sys.modules["websocket._utils"]
+        if "octowebsocket._utils" in sys.modules:
+            del sys.modules["octowebsocket._utils"]
 
         # Mock wsaccel import to raise ImportError
         import builtins
@@ -70,7 +70,7 @@ class UtilsTest(unittest.TestCase):
             return original_import(name, *args, **kwargs)
 
         with patch("builtins.__import__", side_effect=mock_import):
-            import websocket._utils as utils
+            import octowebsocket._utils as utils
 
             # Test valid UTF-8 strings with fallback implementation (convert strings to bytes)
             self.assertTrue(utils.validate_utf8("Hello, World!".encode("utf-8")))
@@ -94,7 +94,7 @@ class UtilsTest(unittest.TestCase):
 
     def test_extract_err_message(self):
         """Test extract_err_message function"""
-        from websocket._utils import extract_err_message
+        from octowebsocket._utils import extract_err_message
 
         # Test with exception that has args
         exc_with_args = Exception("Test error message")
@@ -113,7 +113,7 @@ class UtilsTest(unittest.TestCase):
 
     def test_extract_error_code(self):
         """Test extract_error_code function"""
-        from websocket._utils import extract_error_code
+        from octowebsocket._utils import extract_error_code
 
         # Test with exception that has integer as first arg
         exc_with_code = Exception(404, "Not found")
@@ -134,8 +134,8 @@ class UtilsTest(unittest.TestCase):
     def tearDown(self):
         """Clean up after tests"""
         # Ensure _utils is reimported fresh for next test
-        if "websocket._utils" in sys.modules:
-            del sys.modules["websocket._utils"]
+        if "octowebsocket._utils" in sys.modules:
+            del sys.modules["octowebsocket._utils"]
 
 
 if __name__ == "__main__":

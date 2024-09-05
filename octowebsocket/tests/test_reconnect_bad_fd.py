@@ -5,9 +5,9 @@ import threading
 import time
 from unittest.mock import Mock, patch
 
-from websocket import WebSocket, WebSocketApp
-from websocket._core import WebSocket as CoreWebSocket
-from websocket._exceptions import WebSocketConnectionClosedException
+from octowebsocket import WebSocket, WebSocketApp
+from octowebsocket._core import WebSocket as CoreWebSocket
+from octowebsocket._exceptions import WebSocketConnectionClosedException
 
 
 class ReconnectBadFileDescriptorTest(unittest.TestCase):
@@ -105,8 +105,8 @@ class ReconnectBadFileDescriptorTest(unittest.TestCase):
         )
 
         # Test the actual shutdown method with bad file descriptor
-        with patch("websocket._core.WebSocket.connect") as mock_connect:
-            with patch("websocket._core.WebSocket.recv_data_frame") as mock_recv:
+        with patch("octowebsocket._core.WebSocket.connect") as mock_connect:
+            with patch("octowebsocket._core.WebSocket.recv_data_frame") as mock_recv:
                 # Simulate successful connection
                 mock_connect.return_value = None
 
