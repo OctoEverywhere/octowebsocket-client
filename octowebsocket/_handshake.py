@@ -149,7 +149,8 @@ def _get_handshake_headers(
     else:
         headers.append(options["connection"])
 
-    if subprotocols := options.get("subprotocols"):
+    subprotocols = options.get("subprotocols")
+    if subprotocols:
         headers.append(f'Sec-WebSocket-Protocol: {",".join(subprotocols)}')
 
     if header:
@@ -160,7 +161,8 @@ def _get_handshake_headers(
     server_cookie = CookieJar.get(host, scheme == "wss")
     client_cookie = options.get("cookie", None)
 
-    if cookie := "; ".join(filter(None, [server_cookie, client_cookie])):
+    cookie = "; ".join(filter(None, [server_cookie, client_cookie]))
+    if cookie:
         headers.append(f"Cookie: {cookie}")
 
     headers.extend(("", ""))
