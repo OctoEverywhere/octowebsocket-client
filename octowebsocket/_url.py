@@ -26,6 +26,9 @@ limitations under the License.
 __all__ = ["parse_url", "get_proxy_info"]
 
 
+DEFAULT_NO_PROXY_HOST = ["localhost", "127.0.0.1"]
+
+
 def parse_url(url: str) -> tuple:
     """
     parse url and the result is tuple of
@@ -118,6 +121,9 @@ def _is_no_proxy_host(hostname: str, no_proxy: Optional[List[str]]) -> bool:
     # below hostname.endswith("."), so every hostname ending in a dot would
     # silently bypass the proxy. urllib skips empty entries the same way.
     no_proxy = [entry for entry in no_proxy or [] if entry.lstrip(".")]
+    # OctoChange: local printer connections bypass proxies by default.
+    if not no_proxy:
+        no_proxy = DEFAULT_NO_PROXY_HOST
 
     if "*" in no_proxy:
         return True

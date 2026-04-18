@@ -5,7 +5,13 @@ import unittest
 from unittest.mock import Mock, patch, MagicMock
 import time
 
-from octowebsocket._socket import recv, recv_line, send, DEFAULT_SOCKET_OPTION
+from octowebsocket._socket import (
+    DEFAULT_SOCKET_OPTION,
+    recv,
+    recv_into,
+    recv_line,
+    send,
+)
 from octowebsocket.tests._fakes import FakeSelector
 from octowebsocket._ssl_compat import (
     SSLError,
@@ -157,6 +163,21 @@ class SocketTest(unittest.TestCase):
 
             with self.assertRaises(WebSocketTimeoutException):
                 recv(mock_sock, 100)
+
+    def test_recv_into_ssl_want_read_timeout(self):
+        """Test recv_into with SSLWantReadError that times out"""
+        mock_sock = Mock()
+        mock_sock.recv_into.side_effect = SSLWantReadError()
+        mock_sock.gettimeout.return_value = 1.0
+
+        with patch("selectors.DefaultSelector") as mock_selector_class:
+            mock_selector = Mock()
+            mock_selector_class.return_value.__enter__.return_value = mock_selector
+            mock_selector_class.return_value.__exit__.return_value = False
+            mock_selector.select.return_value = []  # Timeout
+
+            with self.assertRaises(WebSocketTimeoutException):
+                recv_into(mock_sock, bytearray(100))
 
     def test_recv_line(self):
         """Test recv_line functionality"""

@@ -174,10 +174,14 @@ def recv(sock: socket.socket, bufsize: int) -> bytes:
     return bytes_
 
 
-# Fills the entire buffer with data from the socket
+# OctoChange: read directly into the frame buffer. Keep timeout behavior in sync with recv().
 def recv_into(sock: socket.socket, buffer: Union[bytearray, memoryview]) -> int:
     if not sock:
         raise WebSocketConnectionClosedException("socket is already closed.")
+    if not hasattr(sock, "recv_into"):
+        data = recv(sock, len(buffer))
+        buffer[: len(data)] = data
+        return len(data)
 
     def _recv():
         try:
@@ -194,7 +198,7 @@ def recv_into(sock: socket.socket, buffer: Union[bytearray, memoryview]) -> int:
             r = sel.select(sock.gettimeout())
             if r:
                 return sock.recv_into(buffer)
-        return 0
+            raise WebSocketTimeoutException("Connection timed out waiting for data")
 
     bytes_read = 0
     try:
@@ -202,6 +206,9 @@ def recv_into(sock: socket.socket, buffer: Union[bytearray, memoryview]) -> int:
             bytes_read = sock.recv_into(buffer)
         else:
             bytes_read = _recv()
+    except _WOULD_BLOCK as e:
+        # Either the socket is nonblocking or readiness changed before the retry.
+        raise WebSocketTimeoutException("Connection timed out waiting for data") from e
     except TimeoutError:
         raise WebSocketTimeoutException("Connection timed out")
     except socket.timeout as e:

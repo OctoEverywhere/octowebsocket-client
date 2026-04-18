@@ -8,6 +8,7 @@ import struct
 import threading
 import unittest
 from unittest import mock
+from unittest.mock import Mock, patch
 
 import octowebsocket as ws
 from octowebsocket._abnf import ABNF
@@ -279,7 +280,7 @@ class WebSocketAppTest(unittest.TestCase):
         self.assertEqual(reason, "text-reason")
 
     def test_close_frame_triggers_closed_logic(self):
-        """Ensure close frames propagate through closed() to on_error/on_close."""
+        """An orderly peer close delivers the code and reason without an error callback."""
 
         close_payload = b"\x03\xe8close-reason"
         close_frame = ws.ABNF(opcode=ws.ABNF.OPCODE_CLOSE, data=close_payload)
@@ -335,10 +336,7 @@ class WebSocketAppTest(unittest.TestCase):
                 app.run_forever()
 
         self.assertEqual(close_results, [(1000, "close-reason")])
-        self.assertEqual(len(error_results), 1)
-        self.assertIsInstance(error_results[0], ws.WebSocketConnectionClosedException)
-        self.assertEqual(getattr(error_results[0], "status_code", None), 1000)
-        self.assertEqual(getattr(error_results[0], "reason", None), "close-reason")
+        self.assertEqual(error_results, [])
 
     def test_close_exception_legacy_path_has_no_frame(self):
         """Ensure exception path through closed() does not pass a close frame."""
@@ -1193,6 +1191,72 @@ class WebSocketAppUnitTests(unittest.TestCase):
         record = captured.records[0]
         self.assertIs(record.exc_info[0], KeyError)
         self.assertEqual(record.exc_info[1].args, ("missing callback key",))
+
+    def test_run_forever_close_frame_is_clean_shutdown(self):
+        """A close frame should not trigger on_error and should preserve close args."""
+
+        class FakeDispatcher:
+            def read(self, sock, read_callback, check_callback):
+                del sock, check_callback
+                return read_callback()
+
+        class FakeWebSocket:
+            def __init__(self, *args, **kwargs):
+                del args, kwargs
+                self.sock = Mock()
+                self.connected = True
+
+            def settimeout(self, timeout):
+                del timeout
+
+            def connect(self, *args, **kwargs):
+                del args, kwargs
+
+            def recv_data_frame(self, control_frame):
+                del control_frame
+                return (
+                    ws.ABNF.OPCODE_CLOSE,
+                    ws.ABNF(
+                        fin=1,
+                        opcode=ws.ABNF.OPCODE_CLOSE,
+                        data=b"\x03\xe8bye",
+                    ),
+                )
+
+            def close(self, **kwargs):
+                del kwargs
+                self.connected = False
+
+            def shutdown(self):
+                self.connected = False
+
+        on_error = Mock()
+        on_close = Mock()
+        app = ws.WebSocketApp(
+            "ws://example.com",
+            on_error=on_error,
+            on_close=on_close,
+        )
+
+        with patch("octowebsocket._app.WebSocket", FakeWebSocket), patch.object(
+            ws.WebSocketApp,
+            "create_dispatcher",
+            return_value=FakeDispatcher(),
+        ):
+            teardown = app.run_forever()
+
+        self.assertFalse(teardown)
+        on_error.assert_not_called()
+        on_close.assert_called_once_with(app, 1000, "bye")
+
+    def test_set_reconnect_backward_compatibility_alias(self):
+        """The legacy setReconnect name should remain available."""
+        original = ws._app.RECONNECT
+        try:
+            ws.setReconnect(7)
+            self.assertEqual(ws._app.RECONNECT, 7)
+        finally:
+            ws.set_reconnect(original)
 
 
 if __name__ == "__main__":
