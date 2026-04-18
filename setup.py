@@ -22,7 +22,8 @@ limitations under the License.
 
 VERSION = "1.10.0"
 
-install_requires: list[str] = []
+install_requires = []
+
 setup(
     name="octowebsocket-client",
     version=VERSION,
