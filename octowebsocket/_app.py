@@ -1,10 +1,11 @@
 import inspect
+import math
 import socket
 import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-from ._logging import debug, error, info, warning
+from ._logging import _escape_control_chars, debug, error, info, warning, isEnabledForTrace
 from ._abnf import ABNF
 from ._core import WebSocket, getdefaulttimeout
 from ._deadline import SocketDeadline
@@ -150,6 +151,10 @@ class WebSocketApp:
         socket: socket
             Pre-initialized stream socket. With a wss:// URL, a socket that is
             not already an ssl.SSLSocket is wrapped in TLS using sslopt.
+            A redirect is not followed on such a socket (that would connect
+            outside it); it is reported to on_error. A dropped connection on
+            such a socket is not reconnected: run_forever ends, unless on_error
+            puts a new socket into prepared_socket.
         """
         self.url = url
         self.header = header if header is not None else []
@@ -185,6 +190,9 @@ class WebSocketApp:
         self.has_done_teardown = False
         self.has_done_teardown_lock = threading.Lock()
         self.last_close_frame: Optional[ABNF] = None
+        # Held by close() until the server's CLOSE is stored; teardown waits.
+        # Re-entrant: a signal handler may call close() during close().
+        self._close_lock = threading.RLock()
 
     def send(self, data: Union[bytes, str], opcode: int = ABNF.OPCODE_TEXT, use_frame_mask: bool = True, data_start_offset_bytes: Union[int, None] = None, data_msg_length_bytes: Union[int, None] = None) -> None:
         """
@@ -210,36 +218,51 @@ class WebSocketApp:
             Defaults to all remaining bytes after data_start_offset_bytes.
         """
 
-        if not self.sock or self.sock.send(data, opcode, use_frame_mask, data_start_offset_bytes, data_msg_length_bytes) == 0:
+        sock = self.sock  # read once: close() in another thread clears it
+        if not sock or sock.send(data, opcode, use_frame_mask, data_start_offset_bytes, data_msg_length_bytes) == 0:
             raise WebSocketConnectionClosedException("Connection is already closed.")
 
     def send_text(self, text_data: str, use_frame_mask: bool = True) -> None:
         """
         Sends UTF-8 encoded text.
         """
-        if not self.sock or self.sock.send(text_data, ABNF.OPCODE_TEXT, use_frame_mask) == 0:
+        sock = self.sock
+        if not sock or sock.send(text_data, ABNF.OPCODE_TEXT, use_frame_mask) == 0:
             raise WebSocketConnectionClosedException("Connection is already closed.")
 
     def send_bytes(self, data: Union[bytes, bytearray], use_frame_mask: bool = True) -> None:
         """
         Sends a sequence of bytes.
         """
-        if not self.sock or self.sock.send(data, ABNF.OPCODE_BINARY, use_frame_mask) == 0:
+        sock = self.sock
+        if not sock or sock.send(data, ABNF.OPCODE_BINARY, use_frame_mask) == 0:
             raise WebSocketConnectionClosedException("Connection is already closed.")
 
     def close(self, **kwargs: Any) -> None:
         """
         Close websocket connection.
         """
-        self.keep_running = False
-        self._cancel_ping_deadline()
-        sock = self.sock
-        if sock:
-            sock.close(**kwargs)
-            # Capture the peer's close frame before clearing socket reference
-            if sock.close_frame is not None:
-                self.last_close_frame = sock.close_frame
-            self.sock = None
+        # Hold the lock until the server's CLOSE is stored: teardown() waits
+        # for it, so on_close gets the server's code even when run_forever's
+        # thread sees keep_running go False first. If another thread is
+        # already closing, leave it to that thread: waiting here would hang
+        # this caller too when that close() is stuck in a blocked send.
+        if not self._close_lock.acquire(blocking=False):  # pylint: disable=consider-using-with
+            self.keep_running = False
+            return
+        try:
+            self.keep_running = False
+            self._cancel_ping_deadline()
+            sock = self.sock
+            if sock:
+                sock.close(**kwargs)
+                # Capture the peer's close frame before clearing socket reference
+                if sock.close_frame is not None:
+                    self.last_close_frame = sock.close_frame
+                if self.sock is sock:
+                    self.sock = None
+        finally:
+            self._close_lock.release()
 
     def _start_ping_thread(self) -> None:
         self.last_ping_tm = self.last_pong_tm = float(0)
@@ -376,7 +399,8 @@ class WebSocketApp:
         proxy_type: str
             type of proxy from: http, socks4, socks4a, socks5, socks5h
         reconnect: int
-            delay interval when reconnecting
+            delay interval when reconnecting. A connection on a caller-supplied
+            socket is not reconnected (see socket in __init__).
         redirect_limit: int
             Number of HTTP redirects to follow during each opening handshake,
             the same as ``WebSocket.connect(redirect_limit=...)``. Default is 3.
@@ -400,13 +424,27 @@ class WebSocketApp:
 
         if reconnect is None:
             reconnect = RECONNECT
+        elif not reconnect >= 0:
+            # A negative (or NaN) delay ended the run at the first drop on the
+            # built-in dispatchers (time.sleep raised) and reconnected in a
+            # tight loop with rel. Keep the built-in outcome everywhere.
+            warning(f"reconnect={reconnect!r} is not a delay >= 0; not reconnecting")
+            reconnect = 0
 
         if ping_timeout is not None and ping_timeout <= 0:
             raise WebSocketException("Ensure ping_timeout > 0")
         if ping_interval is not None and ping_interval < 0:
             raise WebSocketException("Ensure ping_interval >= 0")
+        # inf/nan crash select() as a ping_timeout, and a nan ping_interval
+        # sends PINGs in a tight loop.
+        if ping_timeout is not None and not math.isfinite(ping_timeout):
+            raise WebSocketException("Ensure ping_timeout is a finite number")
+        if ping_interval is not None and math.isnan(ping_interval):
+            raise WebSocketException("Ensure ping_interval is a number")
         if ping_timeout and ping_interval and ping_interval <= ping_timeout:
             raise WebSocketException("Ensure ping_interval > ping_timeout")
+        if redirect_limit is None:
+            raise WebSocketException("Ensure redirect_limit is an integer")
         if redirect_limit < 0:
             raise WebSocketException("Ensure redirect_limit >= 0")
         if not sockopt:
@@ -422,8 +460,10 @@ class WebSocketApp:
         self.has_done_teardown = False
         self.has_errored = False
         self.keep_running = True
+        # The caller-supplied socket the last connection attempt used.
+        used_socket = None
 
-        def teardown(close_frame: Optional[ABNF] = None) -> None:
+        def teardown(close_frame: Optional[ABNF] = None, wait: bool = True) -> None:
             """
             Tears down the connection.
 
@@ -432,6 +472,10 @@ class WebSocketApp:
             close_frame: ABNF frame
                 If close_frame is set, the on_close handler is invoked
                 with the statusCode and reason from the provided frame.
+            wait: bool
+                Wait for an app.close() running in another thread to store
+                the server's CLOSE. False when tearing down on Ctrl-C or
+                SystemExit.
             """
 
             # teardown() is called in many code paths to ensure resources are cleaned up and on_close is fired.
@@ -440,6 +484,20 @@ class WebSocketApp:
                 if self.has_done_teardown:
                     return
                 self.has_done_teardown = True
+
+            # An app.close() in another thread stores the server's CLOSE under
+            # this lock; wait for it so on_close reports the server's code.
+            # Bounded (close() waits 3 s for the reply by default), so a close()
+            # stuck in a blocked send cannot hold run_forever too. A signal can
+            # interrupt the wait (Ctrl-C, or SystemExit from a handler): finish
+            # the teardown first, so on_close still runs, then re-raise.
+            interrupted: Optional[BaseException] = None
+            if close_frame is None and wait:
+                try:
+                    if self._close_lock.acquire(timeout=4):  # pylint: disable=consider-using-with
+                        self._close_lock.release()
+                except BaseException as e:  # pylint: disable=broad-exception-caught
+                    interrupted = e  # Re-raised after the close callback below.
 
             self._stop_ping_thread()
             self.keep_running = False
@@ -462,6 +520,8 @@ class WebSocketApp:
             )
             # Finally call the callback AFTER all teardown is complete
             self._callback(self.on_close, close_status_code, close_reason)
+            if interrupted is not None:
+                raise interrupted
 
         def cancelled() -> bool:
             return not self.keep_running or (
@@ -469,6 +529,7 @@ class WebSocketApp:
             )
 
         def initialize_socket(reconnecting: bool = False) -> None:
+            nonlocal used_socket
             if cancelled():
                 teardown()
                 return
@@ -478,6 +539,7 @@ class WebSocketApp:
             # Reset close frame to avoid stale data from previous connections
             self.last_close_frame = None
 
+            # A local reference: close() in another thread clears self.sock.
             sock = self.sock = WebSocket(
                 self.get_mask_key,
                 sockopt=sockopt,
@@ -496,6 +558,7 @@ class WebSocketApp:
                 dial_timeout = min(timeout, 30) if timeout is not None else 30
             sock.settimeout(dial_timeout)
             try:
+                used_socket = self.prepared_socket
                 header = self.header() if callable(self.header) else self.header
                 if cancelled():
                     teardown()
@@ -530,7 +593,9 @@ class WebSocketApp:
                     sock.settimeout(timeout)
                 info("Websocket connected")
 
-                if self.ping_interval:
+                # An infinite interval never pings (its wait() used to crash
+                # the ping thread).
+                if self.ping_interval and math.isfinite(self.ping_interval):
                     self._start_ping_thread()
 
                 if cancelled():
@@ -541,10 +606,17 @@ class WebSocketApp:
                 else:
                     self._callback(self.on_open)
 
-                assert dispatcher is not None
                 if cancelled():
+                    # close() in on_open, or in another thread during the
+                    # handshake: the run is over. close() may have found no
+                    # socket yet, so close this one; a closed one is a no-op.
+                    sock.close()
+                    if sock.close_frame is not None:
+                        self.last_close_frame = sock.close_frame
                     teardown()
                     return
+
+                assert dispatcher is not None
                 dispatcher.read(sock.sock, read, check)
             except (
                 WebSocketConnectionClosedException,
@@ -556,6 +628,9 @@ class WebSocketApp:
                 if cancelled() and isinstance(e, Exception):
                     teardown()
                     return
+                if (isinstance(e, OSError) and getattr(e, "winerror", None) == 10038
+                        and sock.sock is None):
+                    e = WebSocketConnectionClosedException("socket is already closed.")
                 handleDisconnect(e)
 
         def read() -> bool:
@@ -577,13 +652,18 @@ class WebSocketApp:
                 WebSocketTimeoutException,
             ) as e:
                 if custom_dispatcher:
-                    return closed(e)
+                    # The connection is gone: stop reading it. closed() has
+                    # already scheduled a reconnect or torn down.
+                    closed(e)
+                    return False
                 else:
                     raise e
 
             if op_code == ABNF.OPCODE_CLOSE:
                 # OctoChange: relay clients handle a peer CLOSE in on_close.
                 # Routing it through on_error would also start error recovery.
+                if frame.data and isEnabledForTrace():
+                    debug(f"Peer CLOSE: {_escape_control_chars(str(self._parse_close_frame(frame)[1]))}")
                 teardown(frame)
                 return False
             elif cancelled() or self.sock is not sock:
@@ -673,12 +753,19 @@ class WebSocketApp:
             self._callback(self.on_error, e)
 
             if isinstance(e, (KeyboardInterrupt, SystemExit)):
-                teardown(close_frame)
+                # Exit now: do not wait for a close() in another thread.
+                teardown(close_frame, wait=False)
                 # Propagate further
                 raise
 
-            if reconnect:
-                info(f"{e} - reconnect")
+            # A caller-supplied socket cannot be reopened, and dialing the URL
+            # instead would leave the caller's tunnel, so a drop is final
+            # unless on_error put a new socket into prepared_socket.
+            stuck = (
+                self.prepared_socket is not None and self.prepared_socket is used_socket
+            )
+            if reconnect and not stuck:
+                info(f"{_escape_control_chars(str(e))} - reconnect")
                 if custom_dispatcher:
                     debug(
                         f"Calling custom dispatcher reconnect [{len(inspect.stack())} frames in stack]"
@@ -686,7 +773,12 @@ class WebSocketApp:
                     assert dispatcher is not None
                     dispatcher.reconnect(reconnect, initialize_socket)
             else:
-                error(f"{e} - goodbye")
+                why = (
+                    " (a caller-supplied socket cannot be reconnected)"
+                    if reconnect
+                    else ""
+                )
+                error(f"{_escape_control_chars(str(e))} - goodbye{why}")
                 teardown(close_frame)
             return self.has_errored
 
@@ -709,7 +801,7 @@ class WebSocketApp:
                     dispatcher.reconnect(reconnect, initialize_socket)
         except (KeyboardInterrupt, Exception) as e:
             info(f"tearing down on exception {e!r}")
-            teardown()
+            teardown(wait=not isinstance(e, KeyboardInterrupt))
             if isinstance(e, KeyboardInterrupt):
                 raise
         finally:

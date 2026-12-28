@@ -1,5 +1,6 @@
 import socket
 import struct
+import sys
 import threading
 import time
 from typing import Any, Callable, Optional, Type, Union
@@ -18,6 +19,7 @@ from ._http import connect, proxy_info
 from ._logging import debug, error, trace, isEnabledForError, isEnabledForTrace
 from ._socket import _validate_timeout, getdefaulttimeout, recv_into, send, sock_opt
 from ._ssl_compat import ssl
+from ._url import parse_url
 from ._utils import NoLock
 from ._deadline import SocketDeadline
 from ._dispatcher import DispatcherBase, WrappedDispatcher
@@ -65,8 +67,15 @@ def _handshake_authority(url: str, addrs: tuple) -> tuple:
 def _url_origin(url: str) -> str:
     """scheme://host[:port] of url, for error messages. The userinfo, path and
     query can carry credentials or tokens and must not end up in logs."""
-    parsed = urlparse(url)
-    host = parsed.hostname or ""
+    try:
+        parsed = urlparse(url)
+    except ValueError:  # e.g. an invalid IPv6 literal in a Location header
+        return "<invalid URL>"
+    if not parsed.scheme:  # a relative or scheme-relative (//host/…) reference
+        return "<relative URL>"
+    host = parsed.hostname
+    if host is None:
+        return "<URL without host>"
     if ":" in host:
         host = f"[{host}]"
     try:
@@ -243,7 +252,7 @@ class WebSocket:
             timeout time (in seconds). This value could be either float/integer.
             None disables the timeout (blocking mode).
         """
-        _validate_timeout(timeout)
+        timeout = _validate_timeout(timeout)
         self.sock_opt.timeout = timeout
         if self.sock:
             self.sock.settimeout(timeout)
@@ -288,6 +297,28 @@ class WebSocket:
             return False
 
     headers = property(getheaders)
+
+    def _reset_connection_state(self, keep: Optional[socket.socket] = None) -> None:
+        """Forget everything a previous connection left, so a WebSocket can be
+        reused: close its socket (unless it is ``keep``, the socket the new
+        connection is handed), and drop its handshake data, CLOSE frame and any
+        partly received frame or fragmented message."""
+        self._closing = self._close_sent = False
+        old_sock, self.sock = self.sock, None
+        self.connected = False
+        if old_sock is not None and old_sock is not keep:
+            try:
+                old_sock.close()
+            except OSError:
+                pass
+        self.handshake_response = None
+        self.close_frame = None
+        self.frame_buffer = frame_buffer(
+            self._recv_into, self.frame_buffer.skip_utf8_validation
+        )
+        self.cont_frame = continuous_frame(
+            self.cont_frame.fire_cont_frame, self.cont_frame.skip_utf8_validation
+        )
 
     def connect(self, url, **options):
         """
@@ -340,14 +371,24 @@ class WebSocket:
         socket: socket
             Pre-initialized stream socket. With a wss:// URL, a socket that is
             not already an ssl.SSLSocket is wrapped in TLS using sslopt.
+            A redirect is not followed on such a socket (that would connect
+            outside it); it raises WebSocketException. An explicit timeout is
+            applied to it; without one it keeps its own.
         """
         if "timeout" in options:
-            _validate_timeout(options["timeout"])
-        self._closing = self._close_sent = False
+            options["timeout"] = _validate_timeout(options["timeout"])
+        if options.get("redirect_limit") is None and "redirect_limit" in options:
+            raise WebSocketException("Ensure redirect_limit is an integer")
         self.sock_opt.timeout = options.get("timeout", self.sock_opt.timeout)
-        self.sock, addrs = connect(
-            url, self.sock_opt, proxy_info(**options), options.pop("socket", None)
-        )
+        caller_socket = options.pop("socket", None)
+        # Reject a bad URL or proxy option before touching the current
+        # connection; parse_url raises the same ValueError connect() would.
+        parse_url(url)
+        proxy = proxy_info(**options)
+        self._reset_connection_state(keep=caller_socket)
+        if caller_socket is not None and options.get("timeout") is not None:
+            caller_socket.settimeout(options["timeout"])
+        self.sock, addrs = connect(url, self.sock_opt, proxy, caller_socket)
 
         try:
             self.handshake_response = handshake(self.sock, url, *addrs, **options)
@@ -363,6 +404,21 @@ class WebSocket:
                             "Redirect response without Location header, "
                             f"status {self.handshake_response.status}"
                         )
+                    try:
+                        parse_url(location)
+                    except ValueError as e:
+                        # Fixed text: parse errors can quote the path and query.
+                        raise WebSocketException(
+                            f"Invalid redirect target {_url_origin(location)}: "
+                            "only absolute ws:// and wss:// URLs are followed"
+                        ) from e
+                    if caller_socket is not None:
+                        raise WebSocketException(
+                            f"Redirect (status {self.handshake_response.status}) "
+                            f"to {_url_origin(location)} not followed: the "
+                            "connection uses a caller-supplied socket, and "
+                            "following it would connect outside that socket"
+                        )
                     if (
                         urlparse(url).scheme.lower() == "wss"
                         and urlparse(location).scheme.lower() == "ws"
@@ -376,14 +432,11 @@ class WebSocket:
                     self.sock.close()
                     try:
                         self.sock, addrs = connect(
-                            url,
-                            self.sock_opt,
-                            proxy_info(**options),
-                            options.pop("socket", None),
+                            url, self.sock_opt, proxy_info(**options), None
                         )
                     except ValueError as e:
                         raise WebSocketException(
-                            f"Invalid redirect target {url!r}: {e}"
+                            f"Invalid redirect target {_url_origin(url)}: {e}"
                         ) from e
                     new_authority = _handshake_authority(url, addrs)
                     if new_authority != authority:
@@ -480,11 +533,13 @@ class WebSocket:
                 raise WebSocketConnectionClosedException("socket is closing")
             while data:
                 bytes_sent = self._send(data)
-                if not bytes_sent and self.sock is not None and self.sock.gettimeout() == 0:
-                    # Some nonblocking wrappers report would-block as zero.
-                    # Retrying in this loop would spin while holding the lock.
-                    raise WebSocketTimeoutException("send would block")
-                # OctoChange : Small optimization to avoid slicing data if all was consumed
+                if not bytes_sent:
+                    # OctoChange: no transport may busy-loop under the send lock.
+                    # A nonblocking caller can retry after waiting for readiness.
+                    gettimeout = getattr(self.sock, "gettimeout", None)
+                    if gettimeout is not None and gettimeout() == 0:
+                        raise WebSocketTimeoutException("send would block")
+                    raise WebSocketConnectionClosedException("socket is already closed.")
                 if bytes_sent == length:
                     break
                 data = data[bytes_sent:]
@@ -755,13 +810,19 @@ class WebSocket:
         """
         Low-level asynchronous abort, wakes up other threads that are waiting in recv_*
         """
-        if self.connected and self.sock is not None:
+        # Not gated on self.connected: close() clears it before waiting for the
+        # peer's CLOSE, and abort() must be able to wake that wait too.
+        if self.sock is not None:
             try:
                 self.sock.shutdown(socket.SHUT_RDWR)
             except (OSError, AttributeError):
                 # Socket already closed or never connected
                 # abort() is best-effort, like shutdown()
                 debug("Socket already closed during abort")
+            if sys.platform == "win32" and self._close_owner.locked():
+                # Winsock shutdown alone need not wake a timed recv. The
+                # closing thread has already given up this connection.
+                self.shutdown()
 
     def shutdown(self):
         """
@@ -769,9 +830,10 @@ class WebSocket:
         """
         if self.sock:
             try:
-                # Some socket wrappers do not expose the standard socket's _closed flag.
-                if not getattr(self.sock, "_closed", False):
-                    self.sock.close()
+                # No _closed pre-check: close() is idempotent for real
+                # sockets, and skipping it for a socket-like object passed
+                # with socket= would leak it.
+                self.sock.close()
             except (OSError, AttributeError):
                 # Socket already closed or invalid file descriptor - this can happen
                 # during reconnection scenarios when network failures occur
@@ -868,6 +930,9 @@ def create_connection(
     socket: socket
         Pre-initialized stream socket. With a wss:// URL, a socket that is
         not already an ssl.SSLSocket is wrapped in TLS using sslopt.
+        A redirect is not followed on such a socket (that would connect
+        outside it); it raises WebSocketException. An explicit timeout is
+        applied to it; without one it keeps its own.
     """
     sockopt = options.pop("sockopt", [])
     sslopt = options.pop("sslopt", {})
@@ -883,5 +948,7 @@ def create_connection(
         **options,
     )
     websock.settimeout(timeout if timeout is not None else getdefaulttimeout())
+    if timeout is not None:
+        options["timeout"] = timeout  # so connect() applies it to a socket=
     websock.connect(url, **options)
     return websock

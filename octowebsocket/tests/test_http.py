@@ -1,5 +1,8 @@
 # -*- coding: utf-8 -*-
 #
+import errno
+import io
+import logging
 import os
 import os.path
 import socket
@@ -17,6 +20,7 @@ from octowebsocket._exceptions import (
 )
 from octowebsocket._http import (
     _get_addrinfo_list,
+    _open_socket,
     _start_proxied_socket,
     _tunnel,
     _wrap_sni_socket,
@@ -47,9 +51,9 @@ limitations under the License.
 """
 
 try:
-    from python_socks._errors import ProxyConnectionError, ProxyError, ProxyTimeoutError
+    from python_socks._errors import ProxyConnectionError, ProxyTimeoutError
 except:
-    from octowebsocket._http import ProxyConnectionError, ProxyError, ProxyTimeoutError
+    from octowebsocket._http import ProxyConnectionError, ProxyTimeoutError
 
 # Skip test to access the internet unless TEST_WITH_INTERNET == 1
 TEST_WITH_INTERNET = os.environ.get("TEST_WITH_INTERNET", "0") == "1"
@@ -68,6 +72,27 @@ class HttpTest(unittest.TestCase):
         self.assertRaises(
             WebSocketException, read_headers, HeaderSockMock("data/header02.txt")
         )
+
+    def test_read_header_trace_escapes_control_chars(self):
+        """A server's header line is traced with control characters escaped, so
+        it cannot forge log lines or send terminal escapes; the parsed value
+        is unchanged."""
+        stream = io.StringIO()
+        octowebsocket.enableTrace(True, handler=logging.StreamHandler(stream))
+        self.addCleanup(octowebsocket.enableTrace, False)
+        sock = SockMock()
+        sock.add_packet(
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"X-Evil: a\rERROR:websocket:forged\x1b[2J\xc2\x85b\r\n"
+            b"\r\n"
+        )
+        _, header, _ = read_headers(sock)
+
+        logged = stream.getvalue()
+        self.assertIn("X-Evil: a\\x0dERROR:websocket:forged\\x1b[2J\\x85b", logged)
+        for raw in ("\r", "\x1b", "\x85"):
+            self.assertNotIn(raw, logged)
+        self.assertEqual(header["x-evil"], "a\rERROR:websocket:forged\x1b[2J\x85b")
 
     def test_read_header_multiple_set_cookie(self):
         """Multiple Set-Cookie headers are collected into a list, not joined"""
@@ -208,6 +233,74 @@ class HttpTest(unittest.TestCase):
                         "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n\r\n",
                     )
 
+    def test_tunnel_sends_whole_request_in_partial_chunks(self):
+        """A CONNECT request bigger than one sock.send() chunk must still
+        arrive whole (N49)."""
+
+        class CappedSock(SockMock):
+            def __init__(self, cap):
+                super().__init__()
+                self.cap = cap
+
+            def send(self, data):
+                self.sent.append(data[: self.cap])
+                return self.cap
+
+        sock = CappedSock(cap=8)
+        sock.add_packet(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        self.assertIs(_tunnel(sock, "example.com", 443, None), sock)
+        self.assertEqual(
+            b"".join(sock.sent).decode("ascii"),
+            "CONNECT example.com:443 HTTP/1.1\r\n" "Host: example.com:443\r\n\r\n",
+        )
+
+    def test_tunnel_basic_auth_keeps_colon_for_empty_password(self):
+        """RFC 7617 user-pass is user-id ":" password, also when the password
+        is empty; a URL without a password gives ("user", "")."""
+        with mock.patch.dict(
+            os.environ, {"http_proxy": "http://user@proxy.local:3128"}, clear=True
+        ):
+            env_auth = octowebsocket._url.get_proxy_info("example.com", False)[2]
+        self.assertEqual(env_auth, ("user", ""))
+
+        for auth, expected in (
+            (env_auth, "Proxy-Authorization: Basic dXNlcjo=\r\n"),  # user:
+            (("user", None), "Proxy-Authorization: Basic dXNlcjo=\r\n"),
+            (("user", "pass"), "Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
+            (("", "pass"), ""),
+            (None, ""),
+        ):
+            with self.subTest(auth=auth):
+                sock = SockMock()
+                sock.add_packet(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                _tunnel(sock, "example.com", 443, auth)
+                self.assertEqual(
+                    b"".join(sock.sent).decode("ascii"),
+                    "CONNECT example.com:443 HTTP/1.1\r\n"
+                    "Host: example.com:443\r\n" + expected + "\r\n",
+                )
+
+    def test_proxy_info_defaults_and_validates_proxy_type(self):
+        """An explicit None (run_forever always passes it) means "http"; only
+        a real value is validated, and the error lists all five protocols."""
+        cfg = proxy_info(http_proxy_host="127.0.0.1", http_proxy_port=9999)
+        self.assertEqual(cfg.proxy_protocol, "http")
+
+        cfg = proxy_info(
+            http_proxy_host="127.0.0.1", http_proxy_port=9999, proxy_type=None
+        )
+        self.assertEqual(cfg.proxy_protocol, "http")
+
+        with self.assertRaisesRegex(
+            WebSocketProxyException,
+            "Only http, socks4, socks4a, socks5, socks5h proxy protocols",
+        ):
+            proxy_info(
+                http_proxy_host="127.0.0.1",
+                http_proxy_port=9999,
+                proxy_type="",
+            )
+
     def test_connect(self):
         # Test proxy error handling without requiring internet - using fast local addresses and short timeouts
         if HAVE_PYTHON_SOCKS:
@@ -324,13 +417,12 @@ class HttpTest(unittest.TestCase):
         ssl_wrapped_socket.close.assert_not_called()
 
         fake_sock = mock.Mock()
-        with mock.patch("octowebsocket._http.send") as send_mock, mock.patch(
+        with mock.patch("octowebsocket._http._send_all"), mock.patch(
             "octowebsocket._http.read_headers", return_value=(200, {}, "OK")
         ):
             returned = _tunnel(fake_sock, "endpoint", 9000, ("demo", "secret"))
 
         self.assertIs(returned, fake_sock)
-        send_mock.assert_called_once()
 
     def test_proxy_connect_closes_socket_on_tls_configuration_error(self):
         options = OptsList()
@@ -424,7 +516,7 @@ class HttpTest(unittest.TestCase):
             "http",
         )
         self.assertRaises(
-            ProxyError,
+            WebSocketProxyException,
             proxy_info,
             http_proxy_host="127.0.0.1",
             http_proxy_port="8080",
@@ -467,6 +559,115 @@ class HttpTest(unittest.TestCase):
             "my_pass321",
         )
         self.assertIsNone(proxy_info().proxy_timeout)
+
+
+class OpenSocketTest(unittest.TestCase):
+    """_open_socket tries every address, closing each failed socket."""
+
+    def setUp(self):
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        self.addCleanup(listener.close)
+        self.port = listener.getsockname()[1]
+        self.good = (
+            socket.AF_INET,
+            socket.SOCK_STREAM,
+            6,
+            "",
+            ("127.0.0.1", self.port),
+        )
+
+    def entry(self, host):
+        return (socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, self.port))
+
+    def open(self, addrinfo_list, sockopt=(), failures=None):
+        """Run _open_socket with socket.socket recording each socket; failures
+        maps a creation index to (stage, exception), stage being "create",
+        "setsockopt" or "connect"."""
+        failures = failures or {}
+        created = []
+        real_socket = socket.socket
+
+        class Recording(real_socket):
+            def __init__(self, *args, **kwargs):
+                self.index = len(created)
+                stage, exc = failures.get(self.index, (None, None))
+                if stage == "create":
+                    created.append(None)
+                    raise exc
+                super().__init__(*args, **kwargs)
+                created.append(self)
+
+            def setsockopt(self, *args):
+                stage, exc = failures.get(self.index, (None, None))
+                if stage == "setsockopt" and args in list(sockopt):
+                    raise exc
+                return super().setsockopt(*args)
+
+            def connect(self, address):
+                stage, exc = failures.get(self.index, (None, None))
+                if stage == "connect":
+                    raise exc
+                return super().connect(address)
+
+        # Replace only octowebsocket._http's view of the socket module: patching
+        # socket.socket itself would also catch sockets that other tests'
+        # server threads create in accept().
+        fake_socket_module = SimpleNamespace(**vars(socket))
+        fake_socket_module.socket = Recording
+        with mock.patch.object(octowebsocket._http, "socket", fake_socket_module):
+            try:
+                return _open_socket(addrinfo_list, list(sockopt), 2), created
+            except BaseException as e:
+                e.created = created
+                raise
+
+    def test_tries_next_address_on_any_oserror(self):
+        tos = (socket.IPPROTO_IP, socket.IP_TOS, 0x20)
+        sock, created = self.open(
+            [
+                self.entry("192.0.2.1"),
+                self.entry("192.0.2.2"),
+                self.entry("192.0.2.3"),
+                self.entry("192.0.2.4"),
+                self.good,
+            ],
+            sockopt=[tos],
+            failures={
+                0: ("connect", TimeoutError("timed out")),
+                1: ("connect", OSError(errno.EHOSTUNREACH, "No route to host")),
+                2: ("create", OSError(errno.EAFNOSUPPORT, "not supported")),
+                3: ("setsockopt", OSError(errno.ENOPROTOOPT, "not available")),
+            },
+        )
+        self.addCleanup(sock.close)
+        self.assertEqual(sock.getpeername(), ("127.0.0.1", self.port))
+        self.assertIs(sock, created[4])
+        for failed in (created[0], created[1], created[3]):
+            self.assertEqual(failed.fileno(), -1)
+
+    def test_raises_last_error_when_every_address_fails(self):
+        with self.assertRaises(OSError) as cm:
+            self.open(
+                [self.entry("192.0.2.1"), self.entry("192.0.2.2")],
+                failures={
+                    0: ("connect", TimeoutError("timed out")),
+                    1: ("connect", OSError(errno.EHOSTUNREACH, "No route")),
+                },
+            )
+        self.assertEqual(cm.exception.errno, errno.EHOSTUNREACH)
+        self.assertEqual(cm.exception.remote_ip, "192.0.2.2")
+        self.assertTrue(all(s.fileno() == -1 for s in cm.exception.created))
+
+    def test_other_exceptions_stop_and_close_the_socket(self):
+        with self.assertRaises(KeyboardInterrupt) as cm:
+            self.open(
+                [self.entry("192.0.2.1"), self.good],
+                failures={0: ("connect", KeyboardInterrupt())},
+            )
+        self.assertEqual(len(cm.exception.created), 1)
+        self.assertEqual(cm.exception.created[0].fileno(), -1)
 
 
 class HttpPureUnitTests(unittest.TestCase):
@@ -544,13 +745,11 @@ class HttpPureUnitTests(unittest.TestCase):
     def test_tunnel_raises_for_non_200(self):
         fake_socket = object()
 
-        with mock.patch("octowebsocket._http.send") as send_mock, mock.patch(
+        with mock.patch("octowebsocket._http._send_all"), mock.patch(
             "octowebsocket._http.read_headers", return_value=(403, {}, "Forbidden")
         ):
             with self.assertRaises(WebSocketProxyException):
                 _tunnel(fake_socket, "example.com", 443, ("user", "pass"))
-
-        send_mock.assert_called()
 
 
 if __name__ == "__main__":

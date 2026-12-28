@@ -26,10 +26,12 @@ import ssl
 import sys
 import threading
 import time
+import traceback
 import zlib
 from urllib.parse import urlparse
 
 import octowebsocket
+from octowebsocket._logging import _escape_control_chars
 
 try:
     import readline  # noqa: F401
@@ -38,6 +40,14 @@ except ImportError:
 
 
 OPCODE_DATA = (octowebsocket.ABNF.OPCODE_TEXT, octowebsocket.ABNF.OPCODE_BINARY)
+
+
+def escape_control_chars(text: str) -> str:
+    """Show terminal control characters as \\xNN instead of sending them.
+    Printed raw, a server's message could drive the terminal: move the cursor
+    to hide output, set the title, or query and set the clipboard with OSC 52.
+    Newlines and tabs are kept."""
+    return _escape_control_chars(text, keep_newlines=True)
 
 
 class VAction(argparse.Action):
@@ -124,6 +134,16 @@ class NonInteractive(RawInput):
 
 
 def main() -> None:
+    """Entry point of the installed wsdump command. An uncaught error still
+    ends with a traceback on stderr and exit status 1, but the server's text
+    in it is escaped like everything else wsdump prints."""
+    try:
+        _main()
+    except Exception:
+        sys.exit(escape_control_chars(traceback.format_exc()))
+
+
+def _main() -> None:
     start_time = time.time()
     args = parse_args()
     if args.verbose > 1:
@@ -141,7 +161,8 @@ def main() -> None:
     if args.nocert:
         opts = {"cert_reqs": ssl.CERT_NONE, "check_hostname": False}
     if args.headers:
-        options["header"] = list(map(str.strip, args.headers.split(",")))
+        # skip empty items, e.g. from a trailing or doubled comma
+        options["header"] = [h.strip() for h in args.headers.split(",") if h.strip()]
     ws = octowebsocket.create_connection(args.url, sslopt=opts, **options)
     if args.raw:
         console = NonInteractive()
@@ -168,6 +189,10 @@ def main() -> None:
     def recv_ws() -> None:
         while True:
             opcode, data = recv()
+            # Octo uses bytearray for unmasked frames. Normalize in the CLI
+            # only, so all output follows the same decoding and escaping path.
+            if isinstance(data, bytearray):
+                data = bytes(data)
             msg = None
             if opcode == octowebsocket.ABNF.OPCODE_TEXT and isinstance(data, bytes):
                 data = str(data, "utf-8")
@@ -195,6 +220,9 @@ def main() -> None:
                 msg = data
 
             if msg is not None:
+                # Every server-controlled string (text, decompressed binary,
+                # close reasons) reaches the terminal through this point.
+                msg = escape_control_chars(msg)
                 if args.timings:
                     console.write(f"{time.time() - start_time}: {msg}")
                 else:
@@ -223,6 +251,6 @@ def main() -> None:
 
 if __name__ == "__main__":
     try:
-        main()
+        _main()
     except Exception as e:
-        print(e)
+        print(escape_control_chars(str(e)))

@@ -28,8 +28,8 @@ from typing import Any, List, Optional
 from ._cookiejar import SimpleCookieJar
 from ._exceptions import WebSocketException, WebSocketBadStatusException
 from ._http import read_headers
-from ._logging import dump, error
-from ._socket import send
+from ._logging import _redact_headers, dump, error
+from ._socket import _send_all
 
 __all__ = ["handshake_response", "handshake", "SUPPORTED_REDIRECT_STATUSES"]
 
@@ -73,8 +73,8 @@ def handshake(
     headers, key = _get_handshake_headers(resource, url, hostname, port, options)
 
     header_str = "\r\n".join(headers)
-    send(sock, header_str)
-    dump("request header", header_str)
+    _send_all(sock, header_str)
+    dump("request header", _redact_headers(header_str))
 
     status, resp = _get_resp_headers(sock)
     if status in SUPPORTED_REDIRECT_STATUSES:
@@ -91,6 +91,20 @@ def _pack_hostname(hostname: str) -> str:
     if ":" in hostname:
         return f"[{hostname}]"
     return hostname
+
+
+def _check_header_value(option: str, value: Any) -> None:
+    """Raise if a caller-supplied handshake value contains CR, LF or NUL.
+    CR or LF would end the header line early and let the value inject headers
+    of its own, so this runs before anything is sent. The value is not
+    converted or otherwise validated here. Only the option name goes in the
+    error: values are often tokens or cookies."""
+    text = str(value)
+    if "\r" in text or "\n" in text or "\0" in text:
+        raise WebSocketException(
+            f"Invalid {option!r} option: CR, LF and NUL are not allowed "
+            "in handshake headers"
+        )
 
 
 def _get_handshake_headers(
@@ -118,6 +132,7 @@ def _get_handshake_headers(
         hostport = f"{_pack_hostname(host)}:{port}"
     if not options.get("suppress_host"):
         if options.get("host"):
+            _check_header_value("host", options["host"])
             headers.append(f'Host: {options["host"]}')
         else:
             headers.append(f"Host: {hostport}")
@@ -125,6 +140,7 @@ def _get_handshake_headers(
     # Origin picks http vs https from the scheme parsed above
     if not options.get("suppress_origin"):
         if "origin" in options and options["origin"] is not None:
+            _check_header_value("origin", options["origin"])
             headers.append(f'Origin: {options["origin"]}')
         elif scheme == "wss":
             headers.append(f"Origin: https://{hostport}")
@@ -147,19 +163,33 @@ def _get_handshake_headers(
     if not options.get("connection"):
         headers.append("Connection: Upgrade")
     else:
+        _check_header_value("connection", options["connection"])
         headers.append(options["connection"])
 
     subprotocols = options.get("subprotocols")
     if subprotocols:
+        for protocol in subprotocols:
+            _check_header_value("subprotocols", protocol)
         headers.append(f'Sec-WebSocket-Protocol: {",".join(subprotocols)}')
 
     if header:
         if isinstance(header, dict):
             header = [": ".join([k, v]) for k, v in header.items() if v is not None]
+        for entry in header:
+            _check_header_value("header", entry)
+            # An empty entry would end the header block early; an entry
+            # without a name or ":" is not a header line either.
+            name, colon, _ = entry.partition(":")
+            if not colon or not name.strip():
+                raise WebSocketException(
+                    "Invalid 'header' option: each entry must be a 'Name: value' line"
+                )
         headers.extend(header)
 
     server_cookie = CookieJar.get(host, scheme == "wss")
     client_cookie = options.get("cookie", None)
+    if client_cookie:
+        _check_header_value("cookie", client_cookie)
 
     cookie = "; ".join(filter(None, [server_cookie, client_cookie]))
     if cookie:

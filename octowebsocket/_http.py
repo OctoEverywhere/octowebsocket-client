@@ -17,9 +17,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
-import errno
 import os
 import socket
+import sys
 from base64 import encodebytes as base64encode
 from typing import Any, Optional, Tuple
 
@@ -28,8 +28,15 @@ from ._exceptions import (
     WebSocketException,
     WebSocketProxyException,
 )
-from ._logging import debug, dump, trace
-from ._socket import DEFAULT_SOCKET_OPTION, recv_line, send
+from ._logging import (
+    _escape_control_chars,
+    _redact_header_line,
+    _redact_headers,
+    debug,
+    dump,
+    trace,
+)
+from ._socket import DEFAULT_SOCKET_OPTION, _send_all, recv_line
 from ._ssl_compat import HAVE_SSL, ssl
 from ._url import get_proxy_info, parse_url
 
@@ -65,7 +72,10 @@ class proxy_info:
             self.proxy_port = options.get("http_proxy_port", 0)
             self.auth = options.get("http_proxy_auth", None)
             self.no_proxy = options.get("http_no_proxy", None)
-            self.proxy_protocol = options.get("proxy_type", "http")
+            # run_forever always passes proxy_type=None; only an explicit
+            # None means "http" (an empty string must stay an error).
+            pt = options.get("proxy_type")
+            self.proxy_protocol = "http" if pt is None else pt
             # Note: If timeout not specified, default python-socks timeout is 60 seconds
             self.proxy_timeout = options.get("http_proxy_timeout", None)
             if self.proxy_protocol not in [
@@ -75,8 +85,9 @@ class proxy_info:
                 "socks5",
                 "socks5h",
             ]:
-                raise ProxyError(
-                    "Only http, socks4, socks5 proxy protocols are supported"
+                raise WebSocketProxyException(
+                    "Only http, socks4, socks4a, socks5, socks5h proxy "
+                    "protocols are supported"
                 )
         else:
             self.proxy_port = 0
@@ -222,43 +233,37 @@ def _get_addrinfo_list(
 
 
 def _open_socket(addrinfo_list, sockopt, timeout):
+    # Try each address in turn, like socket.create_connection(): any OSError
+    # (timeout, EHOSTUNREACH, EAFNOSUPPORT, a socket option the address family
+    # rejects, ...) moves on to the next address, and the last error is raised
+    # when none works. The socket is closed on every failure.
     err = None
     for addrinfo in addrinfo_list:
         family, socktype, proto = addrinfo[:3]
-        sock = socket.socket(family, socktype, proto)
-        sock.settimeout(timeout)
-        for opts in DEFAULT_SOCKET_OPTION:
-            sock.setsockopt(*opts)
-        for opts in sockopt:
-            sock.setsockopt(*opts)
-
         address = addrinfo[4]
-        err = None
-        while not err:
-            try:
-                sock.connect(address)
-            except socket.error as error:
+        sock = None
+        try:
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(timeout)
+            for opts in DEFAULT_SOCKET_OPTION:
+                sock.setsockopt(*opts)
+            for opts in sockopt:
+                sock.setsockopt(*opts)
+            sock.connect(address)
+        except OSError as error:
+            if sock is not None:
                 sock.close()
-                error.remote_ip = str(address[0])  # type: ignore[attr-defined]
-                eConnRefused = (
-                    errno.ECONNREFUSED,
-                    getattr(errno, "WSAECONNREFUSED", errno.ECONNREFUSED),
-                    errno.ENETUNREACH,
-                )
-                if error.errno not in eConnRefused:
-                    raise error
-                err = error
-                continue
-            else:
-                break
-        else:
+            error.remote_ip = str(address[0])  # type: ignore[attr-defined]
+            err = error
             continue
-        break
-    else:
-        if err:
-            raise err
-
-    return sock
+        except BaseException:
+            if sock is not None:
+                sock.close()
+            raise
+        return sock
+    # connect() never passes an empty list (it raises "Host not found").
+    assert err is not None
+    raise err
 
 
 def _sslopt_check_hostname(sslopt: dict) -> Optional[bool]:
@@ -279,12 +284,11 @@ def _wrap_sni_socket(
     context = sslopt.get("context", None)
     if not context:
         context = ssl.SSLContext(sslopt.get("ssl_version", ssl.PROTOCOL_TLS_CLIENT))
-        # Non default context need to manually enable SSLKEYLOGFILE support by setting the keylog_filename attribute.
-        # For more details see also:
-        # * https://docs.python.org/3.8/library/ssl.html?highlight=sslkeylogfile#context-creation
-        # * https://docs.python.org/3.8/library/ssl.html?highlight=sslkeylogfile#ssl.SSLContext.keylog_filename
+        # A custom-built context does not read SSLKEYLOGFILE by itself; read it
+        # as ssl.create_default_context() does: an empty value is unset, and
+        # python -E/-I ignores the environment.
         keylog_file = os.environ.get("SSLKEYLOGFILE")
-        if keylog_file is not None:
+        if keylog_file and not sys.flags.ignore_environment:
             context.keylog_filename = keylog_file
 
         if sslopt.get("cert_reqs", ssl.CERT_NONE) != ssl.CERT_NONE:
@@ -421,15 +425,17 @@ def _tunnel(sock: socket.socket, host: str, port: int, auth: Any) -> socket.sock
 
     # TODO: support digest auth.
     if auth and auth[0]:
-        auth_str = auth[0]
+        # RFC 7617: user-pass = user-id ":" password, so the colon is sent
+        # even when the password is empty (as curl and urllib do).
+        auth_str = auth[0] + ":"
         if auth[1]:
-            auth_str += f":{auth[1]}"
+            auth_str += f"{auth[1]}"
         encoded_str = base64encode(auth_str.encode()).strip().decode().replace("\n", "")
         connect_header += f"Proxy-Authorization: Basic {encoded_str}\r\n"
     connect_header += "\r\n"
-    dump("request header", connect_header)
+    dump("request header", _redact_headers(connect_header))
 
-    send(sock, connect_header)
+    _send_all(sock, connect_header)
 
     try:
         status, _, _ = read_headers(sock)
@@ -467,7 +473,7 @@ def read_headers(sock: socket.socket) -> tuple:
             if not status:
                 raise WebSocketException(f"Invalid status line: {line!r}")
             break
-        trace(line)
+        trace(_escape_control_chars(_redact_header_line(line)))
         if not status:
             status_info = line.split(" ", 2)
             try:

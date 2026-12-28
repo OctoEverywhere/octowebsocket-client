@@ -1,17 +1,21 @@
 # -*- coding: utf-8 -*-
 #
+import base64
+import hashlib
 import os
 import os.path
 import socket
 import ssl
 import struct
 import threading
+import time
 import unittest
 from unittest import mock
 from unittest.mock import Mock, patch
 
 import octowebsocket as ws
 from octowebsocket._abnf import ABNF
+from octowebsocket.tests._fakes import FakePeer, RunForeverHarness
 
 """
 test_app.py
@@ -38,6 +42,31 @@ TEST_WITH_INTERNET = os.environ.get("TEST_WITH_INTERNET", "0") == "1"
 LOCAL_WS_SERVER_PORT = os.environ.get("LOCAL_WS_SERVER_PORT", "-1")
 TEST_WITH_LOCAL_SERVER = LOCAL_WS_SERVER_PORT != "-1"
 TRACEABLE = True
+
+
+def answer_handshake(fake):
+    """Answer the client's opening handshake on a FakePeer."""
+    request = b""
+    while b"\r\n\r\n" not in request:
+        request += fake.peer.recv(4096)
+    key = next(
+        line.split(b":", 1)[1].strip()
+        for line in request.split(b"\r\n")
+        if line.lower().startswith(b"sec-websocket-key:")
+    )
+    accept = base64.b64encode(
+        hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+    )
+    fake.send_raw(
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+        b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+    )
+
+
+def answer_handshake_then_echo_close(fake):
+    """Answer the handshake, then echo the client's CLOSE."""
+    answer_handshake(fake)
+    fake.send_frame(*fake.read_frame())
 
 
 class WebSocketAppTest(unittest.TestCase):
@@ -507,7 +536,8 @@ class WebSocketAppTest(unittest.TestCase):
                 app.run_forever(dispatcher=object())
 
         self.assertTrue(dispatcher_wrapper.read_called)
-        self.assertTrue(dispatcher_wrapper.last_result)
+        # the connection is gone, so the read event must not stay registered
+        self.assertFalse(dispatcher_wrapper.last_result)
         self.assertEqual(close_results, [(None, None)])
         self.assertEqual(len(error_results), 1)
         self.assertIsInstance(error_results[0], ws.WebSocketConnectionClosedException)
@@ -637,6 +667,301 @@ class WebSocketAppTest(unittest.TestCase):
         self.assertEqual(len(error_results), 2)
         self.assertEqual(len(reconnect_results), 1)
 
+    def test_read_stops_after_server_close_once_an_error_happened(self):
+        """read() used to return has_errored as its keep-reading flag (N58):
+        after an earlier error in the same run_forever, a server CLOSE left the
+        dispatcher reading the closed connection until TCP dropped, delaying
+        the reconnect. Every connection must stop reading at its CLOSE."""
+        errors = []
+
+        def on_error(app, e):
+            errors.append(e)
+            harness.script = []  # later connections end with a server CLOSE
+            if len(errors) >= 3:
+                app.keep_running = False
+
+        app = ws.WebSocketApp("ws://example.com/", on_error=on_error)
+        with RunForeverHarness(
+            script=[ws.WebSocketConnectionClosedException("dropped")]
+        ) as harness:
+            app.run_forever(reconnect=1)
+
+        self.assertNotIn(True, harness.read_results)
+        # Octo retries the drop, but the next server CLOSE is terminal and
+        # must not trigger another error or reconnect.
+        self.assertEqual(len(harness.connections), 2)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(harness.read_results[-1], False)
+
+    def test_close_from_another_thread_returns_promptly_with_peer_code(self):
+        """app.close() from another thread (N60, #612): run_forever must return
+        at once and on_close must get the server's close code. The run_forever
+        thread used to miss its wake-up when close() closed the socket under its
+        select() (a stall of up to ping_timeout or 10 s), and to run teardown
+        before close() had stored the server's CLOSE (on_close(None, None))."""
+
+        def serve(fake):
+            answer_handshake(fake)
+            opcode, payload = fake.read_frame()  # the client's CLOSE
+            fake.send_frame(opcode, payload)
+            time.sleep(0.3)  # a server that closes TCP a little later
+            fake.peer.close()
+
+        for run in range(20):  # the old failures were races, most runs hit one
+            with self.subTest(run=run):
+                fake = FakePeer(timeout=5)
+                self.addCleanup(fake.close)
+                threading.Thread(target=serve, args=(fake,), daemon=True).start()
+                opened, closes = threading.Event(), []
+                app = ws.WebSocketApp(
+                    "ws://example.com/",
+                    socket=fake.client,
+                    on_open=lambda app: opened.set(),
+                    on_close=lambda app, code, reason: closes.append(code),
+                )
+                runner = threading.Thread(target=app.run_forever, daemon=True)
+                runner.start()
+                self.assertTrue(opened.wait(2))
+                app.close()
+                runner.join(2)
+                self.assertFalse(runner.is_alive())
+                self.assertEqual(closes, [1000])
+
+    def test_close_reentered_on_the_same_thread_does_not_deadlock(self):
+        """A signal handler that calls close() while close() is still running
+        on the same thread (for example from on_message) must not deadlock on
+        the lock close() holds until the server's CLOSE is stored."""
+        app = ws.WebSocketApp("ws://example.com/")
+        sock = mock.Mock(close_frame=None)
+        # the first WebSocket.close() is interrupted by a second app.close()
+        sock.close.side_effect = lambda **kw: (
+            app.close() if sock.close.call_count == 1 else None
+        )
+        app.sock = sock
+        closer = threading.Thread(target=app.close, daemon=True)
+        closer.start()
+        closer.join(2)
+        self.assertFalse(closer.is_alive())
+        self.assertIsNone(app.sock)
+
+    def test_close_returns_while_another_thread_is_closing(self):
+        """A close() while another thread's close() is still running must not
+        wait for it: that close() can be stuck behind a send that never
+        finishes, and a watchdog's close() would hang too. app.sock stays set,
+        so app.sock.shutdown() can still free the stuck threads."""
+        app = ws.WebSocketApp("ws://example.com/")
+        app.keep_running = True
+        stuck = threading.Event()
+        self.addCleanup(stuck.set)
+        entered = threading.Event()
+        sock = mock.Mock(close_frame=None)
+        sock.close.side_effect = lambda **kw: (entered.set(), stuck.wait(5))
+        app.sock = sock
+        threading.Thread(target=app.close, daemon=True).start()
+        self.assertTrue(entered.wait(2))
+        second = threading.Thread(target=app.close, daemon=True)
+        second.start()
+        second.join(1)
+        self.assertFalse(second.is_alive())
+        self.assertFalse(app.keep_running)
+        self.assertIs(app.sock, sock)
+        self.assertEqual(sock.close.call_count, 1)
+
+    def test_signal_during_teardown_wait_still_calls_on_close(self):
+        """Ctrl-C, or SystemExit from a signal handler, can interrupt
+        teardown's wait for an app.close() in another thread. on_close must
+        still run, and the exception must reach run_forever's caller."""
+
+        class InterruptedLock:
+            """The signal lands in teardown's timed acquire()."""
+
+            def __init__(self, exc):
+                self.exc = exc
+
+            def acquire(self, blocking=True, timeout=-1):
+                if timeout != -1:
+                    raise self.exc
+                return True
+
+            def release(self):
+                pass
+
+            __enter__ = acquire
+
+            def __exit__(self, *exc_info):
+                pass
+
+        for exc in (KeyboardInterrupt, SystemExit):
+            with self.subTest(exc=exc.__name__):
+                fake = FakePeer(timeout=5)
+                self.addCleanup(fake.close)
+                threading.Thread(
+                    target=answer_handshake_then_echo_close, args=(fake,), daemon=True
+                ).start()
+                closes = []
+                app = ws.WebSocketApp(
+                    "ws://example.com/",
+                    socket=fake.client,
+                    on_open=lambda app: app.close(),
+                    on_close=lambda app, code, reason: closes.append(code),
+                )
+                app._close_lock = InterruptedLock(exc())
+                with self.assertRaises(exc):
+                    app.run_forever()
+                self.assertEqual(closes, [1000])
+
+    def test_ctrl_c_does_not_wait_for_another_threads_close(self):
+        """Ctrl-C that reaches run_forever before teardown must end it at once,
+        not wait up to 4 s for an app.close() still running in another
+        thread."""
+        fake = FakePeer(timeout=5)
+        self.addCleanup(fake.close)
+        threading.Thread(
+            target=answer_handshake_then_echo_close, args=(fake,), daemon=True
+        ).start()
+
+        def ctrl_c(app):
+            raise KeyboardInterrupt
+
+        closes = []
+        app = ws.WebSocketApp(
+            "ws://example.com/",
+            socket=fake.client,
+            on_open=ctrl_c,
+            on_close=lambda app, code, reason: closes.append(code),
+        )
+        held, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def other_close():  # holds the lock like a close() awaiting the reply
+            with app._close_lock:
+                held.set()
+                release.wait(10)
+
+        threading.Thread(target=other_close, daemon=True).start()
+        self.assertTrue(held.wait(2))
+        start = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            app.run_forever()
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(closes, [None])
+
+    def test_close_while_connecting_is_not_an_error(self):
+        """app.close() before the handshake completes (N61) or inside on_open
+        (N164) is the requested close: no on_error, one on_close, and
+        run_forever returns False."""
+
+        def slow_handshake(fake):  # answer after 0.8 s; echo a late CLOSE
+            time.sleep(0.8)
+            try:
+                answer_handshake_then_echo_close(fake)
+            except (OSError, ws.WebSocketException):
+                pass  # the client closed during the delay, as intended
+
+        def close_soon(app):
+            time.sleep(0.1)
+            app.close()
+
+        cases = {  # case: (server, on_close code)
+            # close() inside on_open
+            "on_open": (answer_handshake_then_echo_close, 1000),
+            # close() from another thread while the server is slow to answer
+            "handshake": (slow_handshake, None),
+            # close() after the socket object exists but before connect():
+            # header() runs in between, and the connection is then closed
+            "before_connect": (None, None),
+        }
+        for name, (serve, code) in cases.items():
+            with self.subTest(case=name):
+                fake = FakePeer(timeout=5)
+                self.addCleanup(fake.close)
+                if serve is not None:
+                    threading.Thread(target=serve, args=(fake,), daemon=True).start()
+                events = []
+                app = ws.WebSocketApp(
+                    "ws://example.com/",
+                    socket=fake.client,
+                    on_error=lambda app, e: events.append(("error", repr(e))),
+                    on_close=lambda app, c, r: events.append(("close", c)),
+                )
+                if name == "on_open":
+                    app.on_open = lambda app: app.close()
+                elif name == "before_connect":
+                    app.header = lambda: app.close() or []
+                else:
+                    threading.Thread(
+                        target=close_soon, args=(app,), daemon=True
+                    ).start()
+                start = time.monotonic()
+                self.assertIs(app.run_forever(), False)
+                self.assertLess(time.monotonic() - start, 2)
+                self.assertEqual(events, [("close", code)])
+                self.assertIsNone(app.sock)
+
+    def test_close_during_reconnect_backoff_ends_run(self):
+        """close() while run_forever waits to reconnect (N59) must end the run
+        within a fraction of a second: no new connection, no on_reconnect,
+        one on_close."""
+        events = []
+        app = ws.WebSocketApp(
+            "ws://example.com/",
+            on_reconnect=lambda app: events.append("reconnect"),
+            on_close=lambda app, code, reason: events.append("close"),
+        )
+        harness = RunForeverHarness(
+            script=[ws.WebSocketConnectionClosedException("dropped")]
+        )
+        start = harness.clock.now
+        fake_sleep = harness.clock.sleep
+
+        def sleep(seconds):
+            fake_sleep(seconds)
+            if harness.clock.now - start >= 0.6 and app.keep_running:
+                app.close()  # another thread, 0.6 s into the 5 s back-off
+
+        harness.clock.sleep = sleep
+        with harness:
+            app.run_forever(reconnect=5)
+
+        self.assertEqual(len(harness.connections), 1)
+        self.assertEqual(events, ["close"])
+        self.assertLess(harness.clock.now - start, 1)
+
+    def test_caller_socket_drop_is_final_with_reconnect(self):
+        """With socket=, a reconnect would reuse the closed socket, an endless
+        on_error loop (N20), and dialing the URL instead would leave the
+        caller's tunnel, so a drop is final. A new socket that on_error puts
+        in prepared_socket is still used."""
+        drop = ws.WebSocketConnectionClosedException("tunnel dropped")
+        for swap in (False, True):
+            with self.subTest(swap=swap):
+                tunnel, replacement = object(), object()
+                errors, closes = [], []
+
+                def on_error(app, e):
+                    errors.append(e)
+                    if swap and app.prepared_socket is tunnel:
+                        app.prepared_socket = replacement
+                    if len(errors) > 3:  # end a broken build instead of looping
+                        app.keep_running = False
+
+                app = ws.WebSocketApp(
+                    "ws://example.com/",
+                    socket=tunnel,
+                    on_error=on_error,
+                    on_close=lambda app, code, reason: closes.append(code),
+                )
+                with RunForeverHarness(script=[drop]) as harness:
+                    app.run_forever(reconnect=1)
+
+                used = [
+                    next(c[2]["socket"] for c in conn.calls if c[0] == "connect")
+                    for conn in harness.connections
+                ]
+                self.assertEqual(used, [tunnel, replacement] if swap else [tunnel])
+                self.assertEqual(errors, [drop] * len(used))
+                self.assertEqual(len(closes), 1)
+
     @unittest.skipUnless(
         TEST_WITH_LOCAL_SERVER, "Tests using local websocket server are disabled"
     )
@@ -732,12 +1057,9 @@ class WebSocketAppTest(unittest.TestCase):
         app.run_forever(ping_interval=2, ping_timeout=1, reconnect=3)
 
         self.assertEqual(pong_count, 2)
-        if os.name == "nt" and isinstance(exc, OSError):
-            # Windows select() can report the closed socket before the ping timeout.
-            self.assertEqual(exc.winerror, 10038)  # WSAENOTSOCK
-        else:
-            self.assertIsInstance(exc, ws.WebSocketTimeoutException)
-            self.assertEqual(str(exc), "ping/pong timed out")
+        # The read loop notices the closed socket at once and reports it; it
+        # no longer sleeps through the close until the ping/pong timeout.
+        self.assertIsInstance(exc, ws.WebSocketConnectionClosedException)
 
     def test_dispatcher_selection_default(self):
         """Test default dispatcher selection"""
@@ -844,11 +1166,72 @@ class WebSocketAppUnitTests(unittest.TestCase):
         with self.assertRaises(ws.WebSocketException):
             app.run_forever(ping_interval=1, ping_timeout=1)
 
+        # inf/nan crashed select() as a ping_timeout; a nan interval flooded
+        # the server with PINGs (N163)
+        for options in (
+            {"ping_timeout": float("inf")},
+            {"ping_timeout": float("nan")},
+            {"ping_interval": float("nan")},
+            {"ping_interval": float("nan"), "ping_timeout": 5},
+        ):
+            with self.subTest(**options):
+                # the harness keeps a regression off the network
+                harness = RunForeverHarness(
+                    script=[ws.WebSocketConnectionClosedException("dropped")]
+                )
+                with harness, self.assertRaises(ws.WebSocketException):
+                    app.run_forever(**options)
+
+    def test_infinite_ping_interval_sends_no_pings(self):
+        """ping_interval=inf never pings, as before, without starting a ping
+        thread whose wait(inf) crashed with OverflowError (N163)."""
+        app = ws.WebSocketApp("ws://example.com/")
+        harness = RunForeverHarness(
+            script=[ws.WebSocketConnectionClosedException("dropped")]
+        )
+        with harness, mock.patch.object(app, "_start_ping_thread") as start:
+            app.run_forever(ping_interval=float("inf"), ping_timeout=5)
+        start.assert_not_called()
+        self.assertEqual(len(harness.connections), 1)
+
+    def test_invalid_reconnect_delay_does_not_reconnect(self):
+        """A negative or NaN reconnect ended the run at the first drop with the
+        built-in dispatcher (time.sleep raised) and reconnected in a tight
+        loop with rel (N64). It now means no reconnect, with a warning."""
+        for delay in (-1, float("nan")):
+            with self.subTest(reconnect=delay):
+                events = []
+                app = ws.WebSocketApp(
+                    "ws://example.com/",
+                    on_reconnect=lambda app: events.append("reconnect"),
+                    on_close=lambda app, code, reason: events.append("close"),
+                )
+                harness = RunForeverHarness(
+                    script=[ws.WebSocketConnectionClosedException("dropped")]
+                )
+                fake_sleep = harness.clock.sleep
+
+                def sleep(seconds, app=app, harness=harness, fake=fake_sleep):
+                    fake(seconds)
+                    if len(harness.connections) > 2:
+                        app.close()  # a regression reconnects: stop it
+
+                harness.clock.sleep = sleep
+                with harness, self.assertLogs("websocket", "WARNING") as logs:
+                    self.assertTrue(app.run_forever(reconnect=delay))
+                self.assertEqual(len(harness.connections), 1)
+                self.assertEqual(events, ["close"])
+                self.assertIn("not reconnecting", logs.output[0])
+
     def test_run_forever_redirect_limit_zero_refuses_redirects(self):
         """run_forever(redirect_limit=0) does not follow a redirect to another
         host, and a negative limit is rejected; the default still follows it."""
         with self.assertRaises(ws.WebSocketException):
             self._build_app().run_forever(redirect_limit=-1)
+        with self.assertRaisesRegex(
+            ws.WebSocketException, "Ensure redirect_limit is an integer"
+        ):
+            self._build_app().run_forever(redirect_limit=None)
 
         def serve(reply):
             srv = socket.socket()
@@ -892,6 +1275,74 @@ class WebSocketAppUnitTests(unittest.TestCase):
         app = ws.WebSocketApp(url, on_error=lambda _app, e: None)
         app.run_forever()
         self.assertEqual(len(target_hits), 1)
+
+    def test_run_forever_http_proxy_without_proxy_type(self):
+        """run_forever(http_proxy_host=...) reaches an HTTP proxy without an
+        explicit proxy_type (it always passes proxy_type=None, which used to
+        be rejected as an unsupported protocol)."""
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen()
+        srv.settimeout(5)
+        connect_lines = []
+
+        def proxy():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(5)
+                    request = b""
+                    while b"\r\n\r\n" not in request:
+                        request += conn.recv(4096)
+                    connect_lines.append(request.split(b"\r\n", 1)[0])
+                    conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+
+                    request = b""
+                    while b"\r\n\r\n" not in request:
+                        request += conn.recv(4096)
+                    key = next(
+                        line.split(b":", 1)[1].strip()
+                        for line in request.split(b"\r\n")
+                        if line.lower().startswith(b"sec-websocket-key:")
+                    )
+                    accept = base64.b64encode(
+                        hashlib.sha1(
+                            key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                        ).digest()
+                    )
+                    conn.sendall(
+                        b"HTTP/1.1 101 Switching Protocols\r\n"
+                        b"Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        b"Sec-WebSocket-Accept: " + accept + b"\r\n\r\n"
+                    )
+                    # The client closes from on_open; echo its CLOSE frame
+                    # (2 header bytes, 4 mask bytes, 2 code bytes).
+                    close_frame = b""
+                    while len(close_frame) < 8:
+                        close_frame += conn.recv(4096)
+                    conn.sendall(close_frame)
+            except OSError:
+                pass
+
+        threading.Thread(target=proxy, daemon=True).start()
+        self.addCleanup(srv.close)
+        proxy_port = srv.getsockname()[1]
+
+        events = []
+        errors = []
+        app = ws.WebSocketApp(
+            "ws://127.0.0.1:9/",
+            on_open=lambda _app: (events.append("open"), _app.close()),
+            on_close=lambda _app, status, _msg: events.append(status),
+            on_error=lambda _app, e: errors.append(e),
+        )
+        # This fork bypasses localhost by default. Explicitly exercise the proxy.
+        app.run_forever(http_proxy_host="127.0.0.1", http_proxy_port=proxy_port,
+                        http_no_proxy=["unrelated.invalid"])
+
+        self.assertEqual(connect_lines, [b"CONNECT 127.0.0.1:9 HTTP/1.1"])
+        self.assertEqual(events, ["open", 1000])
+        self.assertEqual(errors, [])
 
     def test_run_forever_rejects_when_socket_already_open(self):
         app = self._build_app()
@@ -1004,7 +1455,7 @@ class WebSocketAppUnitTests(unittest.TestCase):
                     dispatcher.timeout.assert_called_once_with(1, mock.ANY, True)
                     sleep.assert_not_called()
                 else:
-                    sleep.assert_called_once_with(1)
+                    sleep.assert_called_once()  # interrupted during the wait
                 sock.connect.assert_called_once()
                 app.on_error.assert_called_once_with(app, connection_error)
                 self._assert_run_forever_cleanup(app, sock)
@@ -1078,6 +1529,40 @@ class WebSocketAppUnitTests(unittest.TestCase):
                 self.assertIs(result, False)
                 self._assert_run_forever_cleanup(app, sock)
                 app.on_close.assert_called_once_with(app, 1000, "goodbye")
+
+    def test_close_reason_is_logged_escaped(self):
+        """The server chooses the CLOSE reason. It is logged with control
+        characters escaped, so it cannot forge log lines; on_close still gets
+        it unchanged."""
+        reason = "bye\r\nERROR:websocket:forged\x1b[2J"
+        app = self._build_app()
+        app.on_close = mock.Mock()
+        sock = mock.Mock()
+        frame = ABNF(
+            fin=1,
+            opcode=ABNF.OPCODE_CLOSE,
+            data=struct.pack("!H", 1000) + reason.encode(),
+        )
+        sock.recv_data_frame.return_value = (frame.opcode, frame)
+
+        def read_once(sock, read_callback, check_callback=None):
+            return read_callback()
+
+        # Octo delivers peer CLOSE without on_error. Check the trace path.
+        with mock.patch("octowebsocket._app.WebSocket", return_value=sock), mock.patch(
+            "octowebsocket._app.Dispatcher.read", side_effect=read_once
+        ), mock.patch("octowebsocket._app.isEnabledForTrace", return_value=True), self.assertLogs(
+            "websocket", level="DEBUG"
+        ) as captured:
+            app.run_forever(reconnect=0)
+
+        (message,) = [
+            r.getMessage() for r in captured.records if "Peer CLOSE:" in r.getMessage()
+        ]
+        self.assertIn("bye\\x0d\\x0aERROR:websocket:forged\\x1b[2J", message)
+        for raw in ("\r", "\n", "\x1b"):
+            self.assertNotIn(raw, message)
+        app.on_close.assert_called_once_with(app, 1000, reason)
 
     def test_run_forever_propagates_system_exit(self):
         for custom_dispatcher in (False, True):

@@ -1,29 +1,37 @@
 # -*- coding: utf-8 -*-
 #
+import copy
+import io
+import logging
 import os
 import os.path
+import pickle
 import socket
 import struct
 import threading
+import time
 import unittest
 from base64 import decodebytes as base64decode
+from base64 import encodebytes as base64encode
+from decimal import Decimal
 from unittest import mock
 
 import octowebsocket as ws
 from octowebsocket._abnf import ABNF
 from octowebsocket._cookiejar import SimpleCookieJar
-from octowebsocket.tests._fakes import HeaderSockMock, SockMock
+from octowebsocket.tests._fakes import FakePeer, HeaderSockMock, SockMock
 from octowebsocket._exceptions import (
     WebSocketBadStatusException,
     WebSocketAddressException,
     WebSocketException,
 )
 from octowebsocket._handshake import CookieJar
+from octowebsocket._handshake import handshake
 from octowebsocket._handshake import _create_sec_websocket_key
 from octowebsocket._handshake import _validate as _validate_header
 from octowebsocket._handshake import _get_handshake_headers
 from octowebsocket._handshake import handshake_response
-from octowebsocket._http import read_headers
+from octowebsocket._http import _tunnel, read_headers
 from octowebsocket._utils import validate_utf8
 
 """
@@ -87,6 +95,42 @@ class WebSocketTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ws.setdefaulttimeout(value)
         ws.setdefaulttimeout(None)
+
+    def test_int_like_timeouts_are_accepted(self):
+        """Types with __index__ (numpy.int64) worked in 1.9.2 and work with
+        socket.settimeout; they are stored as int. Other non-numbers and bool
+        stay rejected."""
+
+        class IntLike:
+            def __index__(self):
+                return 7
+
+        self.addCleanup(ws.setdefaulttimeout, None)
+        ws.setdefaulttimeout(IntLike())
+        self.assertEqual(ws.getdefaulttimeout(), 7)
+        self.assertIs(type(ws.getdefaulttimeout()), int)
+
+        sock = ws.WebSocket()
+        sock.settimeout(IntLike())
+        self.assertIs(type(sock.gettimeout()), int)
+        self.assertEqual(sock.gettimeout(), 7)
+
+        sock = ws.WebSocket()
+        caller_socket = mock.Mock()
+        with mock.patch(
+            "octowebsocket._core.connect", side_effect=RuntimeError("stop")
+        ) as connect_mock:
+            with self.assertRaises(RuntimeError):
+                sock.connect("ws://origin/", timeout=IntLike(), socket=caller_socket)
+        self.assertEqual(connect_mock.call_args[0][1].timeout, 7)
+        caller_socket.settimeout.assert_called_once_with(7)
+
+        for value in (True, False, Decimal("1.5"), "1"):
+            with self.subTest(value=value):
+                with self.assertRaises(TypeError):
+                    ws.setdefaulttimeout(value)
+                with self.assertRaises(TypeError):
+                    ws.WebSocket().settimeout(value)
 
     def test_ws_key(self):
         key = _create_sec_websocket_key()
@@ -487,6 +531,39 @@ class UtilsTest(unittest.TestCase):
 
 
 class HandshakeTest(unittest.TestCase):
+    def test_handshake_sends_whole_request_in_partial_chunks(self):
+        """A request with a large header must still arrive whole when
+        sock.send() accepts only a little at a time (N49)."""
+
+        class CappedSock(SockMock):
+            def __init__(self, cap):
+                super().__init__()
+                self.cap = cap
+
+            def send(self, data):
+                self.sent.append(data[: self.cap])
+                return self.cap
+
+        sock = CappedSock(cap=7)
+        sock.add_packet(
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Connection: Upgrade\r\n"
+            b"Upgrade: websocket\r\n"
+            b"Sec-WebSocket-Accept: Kxep+hNu9n51529fGidYu7a3wO0=\r\n\r\n"
+        )
+        big = "X-Big: " + "a" * 5000
+        with mock.patch(
+            "octowebsocket._handshake._create_sec_websocket_key",
+            return_value="c6b8hTg4EeGb2gQMztV1/g==",
+        ):
+            resp = handshake(
+                sock, "ws://example.com/", "example.com", 80, "/", header=[big]
+            )
+        self.assertEqual(resp.status, 101)
+        request = b"".join(sock.sent).decode()
+        self.assertIn(big, request)
+        self.assertTrue(request.endswith("\r\n\r\n"))
+
     def test_connect_ignores_invalid_cookie(self):
         sock = SockMock()
         sock.add_packet(
@@ -575,6 +652,55 @@ class HandshakeTest(unittest.TestCase):
         self.assertEqual(exc.status_message, "Not Found")
         self.assertIsNone(exc.resp_headers)
         self.assertIsNone(exc.resp_body)
+
+    def test_bad_status_exception_survives_pickle_and_copy(self):
+        """Pickling (how a ProcessPoolExecutor worker's exception reaches the
+        parent) and copying keep the type, the message and every field (N52),
+        plus any other attribute, as for other exceptions."""
+        exc = WebSocketBadStatusException(
+            "Handshake status 403 Forbidden",
+            403,
+            "Forbidden",
+            {"x-reason": "banned"},
+            b"banned",
+        )
+        exc.extra = "kept"
+        for name, clone in (
+            ("pickle", lambda e: pickle.loads(pickle.dumps(e))),
+            ("copy", copy.copy),
+            ("deepcopy", copy.deepcopy),
+        ):
+            with self.subTest(name):
+                other = clone(exc)
+                self.assertIs(type(other), WebSocketBadStatusException)
+                self.assertEqual(str(other), "Handshake status 403 Forbidden")
+                self.assertEqual(other.args, exc.args)
+                self.assertEqual(
+                    (
+                        other.status_code,
+                        other.status_message,
+                        other.resp_headers,
+                        other.resp_body,
+                        other.extra,
+                    ),
+                    (403, "Forbidden", {"x-reason": "banned"}, b"banned", "kept"),
+                )
+
+        # A subclass that inherits __init__ is copied with its fields; one with
+        # its own __init__ is still rebuilt from its args, as before.
+        class Inherited(WebSocketBadStatusException):
+            pass
+
+        class OwnInit(WebSocketBadStatusException):
+            def __init__(self, message):
+                super().__init__(message, 500)
+
+        other = copy.copy(Inherited("m", 403, resp_body=b"x"))
+        self.assertIs(type(other), Inherited)
+        self.assertEqual((other.status_code, other.resp_body), (403, b"x"))
+        other = copy.copy(OwnInit("m"))
+        self.assertIs(type(other), OwnInit)
+        self.assertEqual(other.status_code, 500)
 
     @unittest.skipUnless(TEST_WITH_INTERNET, "Internet-requiring tests are disabled")
     def test_http_ssl(self):
@@ -754,6 +880,167 @@ class HandshakeTest(unittest.TestCase):
             "/", "wss://example.com", "example.com", 443, {}
         )
         self.assertIn("Host: example.com", headers)
+
+    def test_handshake_values_reject_crlf_and_nul(self):
+        """CR, LF or NUL in a caller-supplied handshake value would end the
+        header line and inject headers of its own. The handshake raises before
+        sending anything, and the error does not echo the value."""
+        injected = "x\r\nInjected: yes"
+        cases = {
+            "header list": {"header": [f"X-A: {injected}"]},
+            "header dict value": {"header": {"X-A": injected}},
+            "header dict name": {"header": {injected: "1"}},
+            "subprotocols": {"subprotocols": ["chat", injected]},
+            "origin": {"origin": injected},
+            "host": {"host": injected},
+            "cookie": {"cookie": f"a={injected}"},
+            "connection": {"connection": f"Connection: Upgrade{injected}"},
+            "lone LF": {"origin": "http://o\nInjected: yes"},
+            "lone CR": {"origin": "http://o\rInjected: yes"},
+            "NUL": {"origin": "http://o\0Injected"},
+        }
+        for label, options in cases.items():
+            with self.subTest(label):
+                sock = SockMock()
+                with self.assertRaisesRegex(ws.WebSocketException, "not allowed"):
+                    ws.create_connection("ws://example.com/", socket=sock, **options)
+                self.assertEqual(sock.sent, [])
+
+        with self.assertRaises(ws.WebSocketException) as cm:
+            _get_handshake_headers(
+                "/", "ws://example.com", "example.com", 80, {"cookie": "s=SECRET\r\n"}
+            )
+        self.assertIn("'cookie'", str(cm.exception))
+        self.assertNotIn("SECRET", str(cm.exception))
+
+        # Ordinary values are sent exactly as before
+        with mock.patch.dict(CookieJar.jar, clear=True):
+            headers, _ = _get_handshake_headers(
+                "/",
+                "ws://example.com",
+                "example.com",
+                80,
+                {
+                    "header": {"X-A": "1", "X-Skipped": None},
+                    "subprotocols": ["chat", "v2"],
+                    "origin": "http://o",
+                    "host": "h:81",
+                    "cookie": "a=b",
+                    "connection": "Connection: Upgrade, keep-alive",
+                },
+            )
+        for line in (
+            "Host: h:81",
+            "Origin: http://o",
+            "Connection: Upgrade, keep-alive",
+            "Sec-WebSocket-Protocol: chat,v2",
+            "X-A: 1",
+            "Cookie: a=b",
+        ):
+            self.assertIn(line, headers)
+
+    def test_handshake_rejects_header_entries_that_are_not_lines(self):
+        """An empty entry in a list header ends the request's header block
+        early, so later headers and the Cookie line are sent after the request
+        (N166); an entry without a name or ':' is not a header line either. The
+        handshake raises before sending anything, without echoing the entry."""
+        for entry in ("", "   ", "Bearer SECRET", ": SECRET"):
+            with self.subTest(entry=entry):
+                sock = SockMock()
+                with self.assertRaisesRegex(
+                    ws.WebSocketException, "Invalid 'header' option"
+                ) as cm:
+                    ws.create_connection(
+                        "ws://example.com/",
+                        socket=sock,
+                        header=["X-A: 1", entry, "X-B: 2"],
+                    )
+                self.assertNotIn("SECRET", str(cm.exception))
+                self.assertEqual(sock.sent, [])
+
+    def test_trace_redacts_credentials(self):
+        """enableTrace must not log credential values: Authorization and Cookie
+        in the handshake request, Set-Cookie in the response, and the CONNECT
+        Proxy-Authorization. The wire still carries the real values."""
+        stream = io.StringIO()
+        ws.enableTrace(True, handler=logging.StreamHandler(stream))
+        self.addCleanup(ws.enableTrace, False)
+
+        sock = SockMock()
+        sock.add_packet(
+            b"HTTP/1.1 101 Switching Protocols\r\n"
+            b"Connection: Upgrade\r\n"
+            b"Upgrade: websocket\r\n"
+            b"Sec-WebSocket-Accept: Kxep+hNu9n51529fGidYu7a3wO0=\r\n"
+            b"Set-Cookie: session=SETCOOKIESECRET; domain=example.com\r\n\r\n"
+        )
+        with mock.patch(
+            "octowebsocket._handshake.CookieJar", SimpleCookieJar()
+        ), mock.patch(
+            "octowebsocket._handshake._create_sec_websocket_key",
+            return_value="c6b8hTg4EeGb2gQMztV1/g==",
+        ):
+            websock = ws.create_connection(
+                "ws://example.com/",
+                socket=sock,
+                header=["authorization: Bearer BEARERSECRET", "X-Trace: visible"],
+                cookie="sid=COOKIESECRET",
+            )
+        websock.shutdown()
+
+        tunnel_sock = SockMock()
+        tunnel_sock.add_packet(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        _tunnel(tunnel_sock, "example.com", 443, ("proxyuser", "PROXYSECRET"))
+        proxy_credentials = base64encode(b"proxyuser:PROXYSECRET").decode().strip()
+
+        logged = stream.getvalue()
+        for secret in (
+            "BEARERSECRET",
+            "COOKIESECRET",
+            "SETCOOKIESECRET",
+            proxy_credentials,
+        ):
+            self.assertNotIn(secret, logged)
+        for line in (
+            "authorization: [redacted]",
+            "Cookie: [redacted]",
+            "Set-Cookie: [redacted]",
+            "Proxy-Authorization: [redacted]",
+            "X-Trace: visible",
+        ):
+            self.assertIn(line, logged)
+
+        sent = b"".join(sock.sent) + b"".join(tunnel_sock.sent)
+        for secret in (b"BEARERSECRET", b"COOKIESECRET", proxy_credentials.encode()):
+            self.assertIn(secret, sent)
+
+    def test_trace_redacts_url_query_and_location_credentials(self):
+        """Tokens often travel in the URL query (AWS presigned URLs, Azure Web
+        PubSub access_token) or a redirect's query (OAuth code). The trace keeps
+        the path but not the query, and a Location loses its userinfo (N172)."""
+        stream = io.StringIO()
+        ws.enableTrace(True, handler=logging.StreamHandler(stream))
+        self.addCleanup(ws.enableTrace, False)
+
+        sock = SockMock()
+        sock.add_packet(
+            b"HTTP/1.1 302 Found\r\n"
+            b"Location: ws://user:PWSECRET@example.com/cb?code=CODESECRET\r\n"
+            b"Content-Length: 0\r\n\r\n"
+        )
+        with self.assertRaisesRegex(ws.WebSocketException, "Redirect limit exhausted"):
+            ws.WebSocket().connect(
+                "ws://example.com/ws?access_token=QUERYSECRET",
+                socket=sock,
+                redirect_limit=0,
+            )
+
+        logged = stream.getvalue()
+        for secret in ("QUERYSECRET", "PWSECRET", "CODESECRET"):
+            self.assertNotIn(secret, logged)
+        self.assertIn("GET /ws?[redacted] HTTP/1.1", logged)
+        self.assertIn("Location: ws://example.com/cb?[redacted]", logged)
+        self.assertIn(b"QUERYSECRET", b"".join(sock.sent))
 
     def test_handshake_cookie_from_multiple_set_cookie(self):
         """Cookies received as two Set-Cookie headers must reach the next
@@ -1093,6 +1380,141 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         for socket_mock in sockets:
             socket_mock.close.assert_called_once()
 
+    def _reuse_peer(self, status=101):
+        """A FakePeer whose handshake answer is already queued, for the
+        suite's fixed key (patched by the caller). recv_line reads one byte
+        at a time, so frames queued after the answer are not swallowed."""
+        peer = FakePeer()
+        self.addCleanup(peer.close)
+        if status == 101:
+            peer.send_raw(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                b"Connection: Upgrade\r\n"
+                b"Sec-WebSocket-Accept: Kxep+hNu9n51529fGidYu7a3wO0=\r\n\r\n"
+            )
+        else:
+            peer.send_raw(b"HTTP/1.1 %d Nope\r\nContent-Length: 0\r\n\r\n" % status)
+        return peer
+
+    def test_reconnect_starts_from_a_clean_state(self):
+        """Reusing a WebSocket must not carry frame state, the socket or the
+        handshake data over from the previous connection (N46, N153)."""
+        key_patch = mock.patch(
+            "octowebsocket._handshake._create_sec_websocket_key",
+            return_value="c6b8hTg4EeGb2gQMztV1/g==",
+        )
+        key_patch.start()
+        self.addCleanup(key_patch.stop)
+
+        # A timeout after one header byte, or inside a fragmented message,
+        # then close() and connect() again: the new server's frame is read.
+        for leftover in (
+            b"\x81",
+            ABNF(0, 0, 0, 0, ABNF.OPCODE_TEXT, 0, b"ab").format(),
+        ):
+            with self.subTest(leftover=leftover):
+                sock = ws.WebSocket()
+                first = self._reuse_peer()
+                sock.connect("ws://example.com/", socket=first.client, timeout=0.2)
+                first.send_raw(leftover)
+                with self.assertRaises(ws.WebSocketTimeoutException):
+                    sock.recv()
+                sock.close(timeout=0.2)
+
+                second = self._reuse_peer()
+                sock.connect("ws://example.com/", socket=second.client, timeout=1)
+                second.send_frame(ABNF.OPCODE_TEXT, b"hello")
+                self.assertEqual(sock.recv(), "hello")
+                # Reset the fork's writer state and keep the zero-copy reader.
+                self.assertEqual(sock.frame_buffer.recv_into, sock._recv_into)
+                self.assertEqual(sock.send(bytearray(8) + b"ok", 2, False, 8, 2), 8)
+                sock.shutdown()
+
+        # connect() over a live connection closes the old socket.
+        sock = ws.WebSocket()
+        first = self._reuse_peer()
+        sock.connect("ws://example.com/", socket=first.client, timeout=1)
+        second = self._reuse_peer()
+        sock.connect("ws://example.com/", socket=second.client, timeout=1)
+        self.assertEqual(first.client.fileno(), -1)
+        while first.peer.recv(4096):  # the old server reads the request, then EOF
+            pass
+        self.assertIs(sock.sock, second.client)
+        sock.shutdown()
+
+        # A failed reconnect leaves nothing from the first connection.
+        sock = ws.WebSocket()
+        sock.connect("ws://example.com/", socket=self._reuse_peer().client, timeout=1)
+        self.assertEqual(sock.getstatus(), 101)
+        with self.assertRaises(WebSocketBadStatusException):
+            sock.connect(
+                "ws://example.com/", socket=self._reuse_peer(403).client, timeout=1
+            )
+        self.assertFalse(sock.connected)
+        self.assertIsNone(sock.sock)
+        self.assertIsNone(sock.getstatus())
+        self.assertIsNone(sock.getheaders())
+
+        # A connect() rejected for its arguments leaves a live connection
+        # untouched, as before.
+        sock = ws.WebSocket()
+        live = self._reuse_peer()
+        sock.connect("ws://example.com/", socket=live.client, timeout=1)
+        for url, options, error in (
+            ("ws://example.com/", {"timeout": True}, TypeError),
+            ("ws://example.com/", {"redirect_limit": None}, ws.WebSocketException),
+            (
+                "ws://example.com/",
+                {
+                    "http_proxy_host": "127.0.0.1",
+                    "http_proxy_port": 1,
+                    "proxy_type": "",
+                },
+                ws.WebSocketProxyException,
+            ),
+            ("http://example.com/", {}, ValueError),
+        ):
+            with self.subTest(url=url, options=options):
+                with self.assertRaises(error):
+                    sock.connect(url, **options)
+                self.assertTrue(sock.connected)
+                self.assertIs(sock.sock, live.client)
+        live.send_frame(ABNF.OPCODE_TEXT, b"still here")
+        self.assertEqual(sock.recv(), "still here")
+        sock.shutdown()
+
+    def test_connect_redirect_limit_none_and_negative(self):
+        """redirect_limit=None raises a clean error (it used to be a raw
+        TypeError from range(None)); a negative limit keeps today's behavior:
+        no redirect is followed, so the redirect is reported as exhausted."""
+        sock = ws.WebSocket()
+        redirect_resp = handshake_response(302, {"location": "ws://redirect"}, None)
+
+        with mock.patch("octowebsocket._core.connect") as connect_mock:
+            with self.assertRaisesRegex(
+                ws.WebSocketException, "Ensure redirect_limit is an integer"
+            ):
+                sock.connect("ws://origin", redirect_limit=None)
+        self.assertEqual(connect_mock.call_count, 0)
+        self.assertIsNone(sock.sock)
+
+        def fake_connect(url, *args, **kwargs):
+            socket_mock = mock.Mock()
+            return socket_mock, ("redirect", 80, "/")
+
+        with mock.patch(
+            "octowebsocket._core.connect", side_effect=fake_connect
+        ) as connect_mock, mock.patch(
+            "octowebsocket._core.handshake", return_value=redirect_resp
+        ):
+            with self.assertRaisesRegex(
+                ws.WebSocketException, "Redirect limit exhausted"
+            ):
+                sock.connect("ws://origin", redirect_limit=-1)
+        self.assertEqual(connect_mock.call_count, 1)
+        self.assertFalse(sock.connected)
+        self.assertIsNone(sock.sock)
+
     def test_connect_redirect_invalid_target_raises(self):
         sock = ws.WebSocket()
         redirect_resp = handshake_response(302, {"location": "https://redirect"}, None)
@@ -1106,7 +1528,7 @@ class WebSocketCoreUnitTests(unittest.TestCase):
             "octowebsocket._core.connect", side_effect=fake_connect
         ), mock.patch("octowebsocket._core.handshake", return_value=redirect_resp):
             with self.assertRaisesRegex(
-                ws.WebSocketException, "Invalid redirect target 'https://redirect'"
+                ws.WebSocketException, "Invalid redirect target https://redirect"
             ):
                 sock.connect("ws://origin", redirect_limit=2)
 
@@ -1199,6 +1621,165 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         self.assertFalse(sock.connected)
         self.assertIsNone(sock.sock)
 
+    def test_connect_with_caller_socket_does_not_follow_redirect(self):
+        """A redirect on a caller-supplied socket (an SSH or Tor tunnel, a unix
+        socket) must not make the client dial the new location directly, outside
+        that tunnel and with the caller's credentials."""
+        target = socket.socket()
+        target.bind(("127.0.0.1", 0))
+        target.listen()
+        target.settimeout(0.2)
+        self.addCleanup(target.close)
+        target_port = target.getsockname()[1]
+
+        tunnel, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        # a stalled answerer must fail the test, not hang the suite
+        tunnel.settimeout(5)
+
+        def answer_302():
+            peer.recv(65536)
+            peer.sendall(
+                b"HTTP/1.1 302 Found\r\n"
+                + f"Location: ws://user:pw@127.0.0.1:{target_port}/x?t=1\r\n".encode()
+                + b"Content-Length: 0\r\n\r\n"
+            )
+
+        server = threading.Thread(target=answer_302, daemon=True)
+        server.start()
+        websock = ws.WebSocket()
+        with self.assertRaisesRegex(
+            ws.WebSocketException,
+            rf"Redirect \(status 302\) to ws://127\.0\.0\.1:{target_port} not followed",
+        ):
+            websock.connect(
+                "ws://example.com/",
+                socket=tunnel,
+                header=["Authorization: Bearer SECRET"],
+                timeout=2,  # if the redirect is followed, fail instead of hanging
+            )
+        server.join(5)
+
+        with self.assertRaises(socket.timeout):
+            target.accept()
+        self.assertFalse(websock.connected)
+        self.assertIsNone(websock.sock)
+
+    def test_malformed_redirect_location_raises_websocket_exception(self):
+        """A server-controlled Location that urlparse rejects must raise
+        WebSocketException on every path (N149), and the target in the message
+        must not carry its path or query (N148)."""
+
+        def answer_302(peer, location):
+            peer.recv(65536)
+            peer.sendall(
+                b"HTTP/1.1 302 Found\r\n"
+                + f"Location: {location}\r\n".encode()
+                + b"Content-Length: 0\r\n\r\n"
+            )
+
+        for location in (
+            "ws://[::1/x",
+            # parse errors quote everything before the first ":", which here
+            # includes the query
+            "/cb?code=SECRET&redirect_uri=https://app.example/",
+            "//idp.example/cb?code=SECRET&redirect_uri=https://app.example/",
+        ):
+            with self.subTest(location=location, path="caller socket"):
+                # connect() closes the caller socket when it raises, so each
+                # subTest needs a fresh one
+                tunnel, peer = socket.socketpair()
+                self.addCleanup(peer.close)
+                # a stalled answerer must fail the test, not hang the suite
+                tunnel.settimeout(5)
+                server = threading.Thread(
+                    target=answer_302, args=(peer, location), daemon=True
+                )
+                server.start()
+                websock = ws.WebSocket()
+                with self.assertRaises(ws.WebSocketException) as caught:
+                    websock.connect("ws://example.com/", socket=tunnel, timeout=2)
+                self.assertNotIn("SECRET", str(caught.exception))
+                self.assertNotIn("to ://", str(caught.exception))
+                self.assertNotIsInstance(caught.exception, ws.WebSocketTimeoutException)
+                server.join(5)
+
+        # the wss->ws downgrade check parses Location too
+        redirect_resp = handshake_response(302, {"location": "ws://[::1/x"}, None)
+        with mock.patch(
+            "octowebsocket._core.connect", return_value=(mock.Mock(), ("origin", 443, "/"))
+        ), mock.patch("octowebsocket._core.handshake", return_value=redirect_resp):
+            with self.assertRaisesRegex(
+                ws.WebSocketException, "Invalid redirect target <invalid URL>"
+            ):
+                ws.WebSocket().connect("wss://origin/")
+
+        # a Location that is not a ws/wss URL is refused with a fixed message
+        redirect_resp = handshake_response(
+            302, {"location": "https://idp.example/cb?code=SECRET"}, None
+        )
+        with mock.patch(
+            "octowebsocket._core.connect", return_value=(mock.Mock(), ("origin", 80, "/"))
+        ) as connect_mock, mock.patch(
+            "octowebsocket._core.handshake", return_value=redirect_resp
+        ):
+            with self.assertRaisesRegex(
+                ws.WebSocketException, r"Invalid redirect target https://idp\.example:"
+            ) as caught:
+                ws.WebSocket().connect("ws://origin/")
+            self.assertNotIn("SECRET", str(caught.exception))
+            self.assertEqual(connect_mock.call_count, 1)
+
+        # a ValueError from dialing a valid ws:// target (an IDNA label that is
+        # too long) shows only the target's origin
+        def first_hop_ok_then_invalid(url, *args, **kwargs):
+            if url != "ws://origin/":
+                raise UnicodeError("label too long")
+            return mock.Mock(), ("origin", 80, "/")
+
+        redirect_resp = handshake_response(
+            302, {"location": "ws://idp.example/cb?code=SECRET"}, None
+        )
+        with mock.patch(
+            "octowebsocket._core.connect", side_effect=first_hop_ok_then_invalid
+        ), mock.patch("octowebsocket._core.handshake", return_value=redirect_resp):
+            with self.assertRaisesRegex(
+                ws.WebSocketException,
+                r"Invalid redirect target ws://idp\.example: label too long",
+            ) as caught:
+                ws.WebSocket().connect("ws://origin/")
+            self.assertNotIn("SECRET", str(caught.exception))
+
+    def test_explicit_timeout_applies_to_caller_socket(self):
+        """An explicit timeout bounds the handshake on a caller-supplied socket
+        (N109); without one, the socket keeps its own timeout."""
+        cases = (
+            # (socket's own timeout, API, options, expected socket timeout)
+            (5, "connect", {"timeout": 0.2}, 0.2),
+            (5, "create_connection", {"timeout": 0.2}, 0.2),
+            (0.2, "connect", {}, 0.2),
+            (0.2, "connect", {"timeout": None}, 0.2),
+            (0.2, "create_connection", {}, 0.2),
+        )
+        for own, api, options, expected in cases:
+            with self.subTest(own=own, api=api, options=options):
+                tunnel, peer = socket.socketpair()  # the peer never answers
+                self.addCleanup(tunnel.close)
+                self.addCleanup(peer.close)
+                tunnel.settimeout(own)
+                start = time.monotonic()
+                with self.assertRaises(ws.WebSocketTimeoutException):
+                    if api == "connect":
+                        ws.WebSocket().connect(
+                            "ws://example.com/", socket=tunnel, **options
+                        )
+                    else:
+                        ws.create_connection(
+                            "ws://example.com/", socket=tunnel, **options
+                        )
+                self.assertLess(time.monotonic() - start, 2)
+                self.assertEqual(tunnel.gettimeout(), expected)
+
     def test_shutdown_and_abort(self):
         sock = ws.WebSocket()
         socket_mock = mock.Mock()
@@ -1217,6 +1798,40 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         sock.abort()
         socket_mock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
 
+        # a wrapper without _closed (the socket= option): close must run (N48)
+        socket_mock = mock.Mock(spec=["close"])
+        sock.sock = socket_mock
+        sock.connected = True
+        sock.shutdown()
+        socket_mock.close.assert_called_once()
+        self.assertIsNone(sock.sock)
+
+    def test_shutdown_closes_wrapper_socket_and_peer_sees_eof(self):
+        class Wrapped:
+            """A socket-like transport without CPython's private _closed."""
+
+            def __init__(self, s):
+                self._s = s
+
+            def __getattr__(self, name):
+                if name == "_closed":
+                    raise AttributeError(name)
+                return getattr(self._s, name)
+
+        ours, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        peer.settimeout(2)
+        sock = ws.WebSocket()
+        sock.sock = Wrapped(ours)
+        sock.connected = True
+
+        sock.shutdown()
+
+        self.assertIsNone(sock.sock)
+        self.assertFalse(sock.connected)
+        self.assertEqual(ours.fileno(), -1)
+        self.assertEqual(peer.recv(1), b"")  # the peer sees EOF, not a leak
+
     def test_abort_tolerates_dead_socket(self):
         sock = ws.WebSocket()
         # never-connected socket: shutdown() raises ENOTCONN
@@ -1227,6 +1842,74 @@ class WebSocketCoreUnitTests(unittest.TestCase):
 
         sock.abort()  # must not raise
         real.close()
+
+    def test_send_raises_when_the_socket_makes_no_progress(self):
+        """A blocking or timed transport whose send() returns 0 (a paramiko
+        channel after abort() shut its write side) must make send() raise
+        instead of retrying the same bytes forever. A non-blocking transport
+        may return 0 for "would block". Octo lets the caller wait and retry."""
+
+        class ZeroSend:
+            def __init__(self, timeout, zeros):
+                self.timeout = timeout
+                self.zeros = zeros
+                self.calls = 0
+                self.sent = b""
+
+            def send(self, data):
+                self.calls += 1
+                if self.calls > 100:  # a regression must fail, not hang
+                    raise RuntimeError("send() kept retrying")
+                if self.calls <= self.zeros:
+                    return 0
+                self.sent += data
+                return len(data)
+
+            def gettimeout(self):
+                return self.timeout
+
+        for timeout in (None, 1):
+            with self.subTest(timeout=timeout):
+                sock = ws.WebSocket()
+                sock.sock = ZeroSend(timeout, zeros=100)
+                sock.connected = True
+                with self.assertRaises(ws.WebSocketConnectionClosedException):
+                    sock.send("x")
+                self.assertEqual(sock.sock.calls, 1)
+
+        sock = ws.WebSocket()
+        sock.sock = ZeroSend(0, zeros=3)
+        sock.connected = True
+        for _ in range(3):
+            with self.assertRaises(ws.WebSocketTimeoutException):
+                sock.send("x")
+        self.assertEqual(sock.send("x"), 7)  # the whole masked frame
+        self.assertEqual(sock.sock.calls, 4)
+        self.assertEqual(len(sock.sock.sent), 7)
+
+    def test_abort_wakes_close_waiting_for_the_peer(self):
+        """close() clears connected before it waits for the peer's CLOSE;
+        abort() from another thread must still wake that wait (N47)."""
+        with mock.patch(
+            "octowebsocket._handshake._create_sec_websocket_key",
+            return_value="c6b8hTg4EeGb2gQMztV1/g==",
+        ):
+            sock = ws.WebSocket()
+            peer = self._reuse_peer()  # never answers the CLOSE
+            sock.connect("ws://example.com/", socket=peer.client, timeout=5)
+        request = b""
+        while b"\r\n\r\n" not in request:  # the client's handshake request
+            request += peer.peer.recv(4096)
+
+        closer = threading.Thread(
+            target=sock.close, kwargs={"timeout": None}, daemon=True
+        )
+        closer.start()
+        self.assertEqual(peer.read_frame()[0], ABNF.OPCODE_CLOSE)  # close() is waiting
+        sock.abort()
+        closer.join(2)
+        self.assertFalse(closer.is_alive())
+        self.assertIsNone(sock.sock)
 
     def test_create_connection_uses_custom_class(self):
         class DummySocket:
