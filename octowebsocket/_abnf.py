@@ -419,6 +419,7 @@ class frame_buffer:
         # Set once the stream has lost frame sync; see _lose_sync().
         self.sync_error: Optional[str] = None
         self.close_frame: Optional[ABNF] = None
+        self.ping_deadline = None
         self.clear()
         self.lock = Lock()
 
@@ -524,7 +525,9 @@ class frame_buffer:
                     raise WebSocketProtocolException("Mask not received")
                 payload = ABNF.mask(mask_value, payload)
 
-            # Reset for next frame
+            # Give a slow frame time to finish, but subsequent data frames
+            # cannot indefinitely extend the unanswered PING's deadline.
+            self.ping_deadline = None
             self.clear()
 
             frame = ABNF(fin, rsv1, rsv2, rsv3, opcode, has_mask, payload)
@@ -594,6 +597,11 @@ class frame_buffer:
                     )
                 recv_so_far_bytes += bytes_read
                 shortage -= bytes_read
+                # OctoChange: extend the idle budget only on a multi-read field.
+                # A healthy large transfer can defer the next control frame.
+                deadline = self.ping_deadline
+                if deadline is not None and (shortage or recv_so_far_bytes > bytes_read):
+                    deadline.progress()
 
             return buffer
 

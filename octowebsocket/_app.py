@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from ._logging import debug, error, info, warning
 from ._abnf import ABNF
 from ._core import WebSocket, getdefaulttimeout
+from ._deadline import SocketDeadline
 from ._exceptions import (
     WebSocketConnectionClosedException,
     WebSocketException,
@@ -176,6 +177,8 @@ class WebSocketApp:
         self.ping_interval = float(0)
         self.ping_timeout: Optional[Union[float, int]] = None
         self.ping_payload = ""
+        self._ping_lock = threading.RLock()
+        self._ping_deadline: Optional[SocketDeadline] = None
         self.subprotocols = subprotocols
         self.prepared_socket = socket
         self.has_errored = False
@@ -229,6 +232,7 @@ class WebSocketApp:
         Close websocket connection.
         """
         self.keep_running = False
+        self._cancel_ping_deadline()
         sock = self.sock
         if sock:
             sock.close(**kwargs)
@@ -245,10 +249,21 @@ class WebSocketApp:
         self.ping_thread.daemon = True
         self.ping_thread.start()
 
+    def _cancel_ping_deadline(self) -> None:
+        with self._ping_lock:
+            if self._ping_deadline is not None:
+                deadline, self._ping_deadline = self._ping_deadline, None
+                deadline.cancel()
+                sock = self.sock
+                if sock is not None:
+                    sock.frame_buffer.ping_deadline = None
+
     def _stop_ping_thread(self) -> None:
         if self.stop_ping:
             self.stop_ping.set()
-        if self.ping_thread and self.ping_thread.is_alive():
+        self._cancel_ping_deadline()
+        if (self.ping_thread and self.ping_thread is not threading.current_thread()
+                and self.ping_thread.is_alive()):
             self.ping_thread.join(3)
             if self.ping_thread.is_alive():
                 # The worker keeps its own stop event and will exit when the blocked ping returns.
@@ -270,17 +285,24 @@ class WebSocketApp:
         if stop_ping is None or self.keep_running is False:
             return
         while not stop_ping.wait(self.ping_interval) and self.keep_running is True:
-            sock = self.sock
-            # A reconnect may have completed just as the wait timed out.
-            if stop_ping is not self.stop_ping:
-                return
-            if sock:
+            with self._ping_lock:
+                sock = self.sock
+                # A reconnect may have completed just as the wait timed out.
+                if stop_ping is not self.stop_ping or not self.keep_running:
+                    return
+                if not sock or self._ping_deadline is not None:
+                    continue
                 self.last_ping_tm = time.time()
-                try:
-                    debug("Sending ping")
-                    sock.ping(self.ping_payload)
-                except Exception as e:
-                    debug(f"Failed to send ping: {e}")
+                if self.ping_timeout and sock.sock is not None:
+                    # Start before writing. A blocked sender or an incomplete
+                    # frame can prevent the dispatcher from checking timeouts.
+                    self._ping_deadline = SocketDeadline(sock.sock, self.ping_timeout)
+                    sock.frame_buffer.ping_deadline = self._ping_deadline
+            try:
+                debug("Sending ping")
+                sock.ping(self.ping_payload)
+            except Exception as e:
+                debug(f"Failed to send ping: {e}")
 
     def ready(self):
         return self.sock and self.sock.connected
@@ -422,12 +444,12 @@ class WebSocketApp:
             self._stop_ping_thread()
             self.keep_running = False
 
-            if self.sock:
+            current_sock = self.sock
+            if current_sock:
                 # in cases like handleDisconnect, the "on_error" callback is called first. If the WebSocketApp
                 # is being used in a multithreaded application, we nee to make sure that "self.sock" is cleared
                 # before calling close, otherwise logic built around the sock being set can cause issues -
                 # specifically calling "run_forever" again, since is checks if "self.sock" is set.
-                current_sock = self.sock
                 self.sock = None
                 current_sock.close()
 
@@ -571,6 +593,7 @@ class WebSocketApp:
                 self._callback(self.on_ping, frame.data)
             elif op_code == ABNF.OPCODE_PONG:
                 self.last_pong_tm = time.time()
+                self._cancel_ping_deadline()
                 self._callback(self.on_pong, frame.data)
             elif op_code == ABNF.OPCODE_CONT and self.on_cont_message:
                 self._callback(self.on_data, frame.data, frame.opcode, frame.fin)
@@ -586,26 +609,14 @@ class WebSocketApp:
             return True
 
         def check() -> bool:
-            if self.ping_timeout:
-                has_timeout_expired = (
-                    time.time() - self.last_ping_tm > self.ping_timeout
-                )
-                has_pong_not_arrived_after_last_ping = (
-                    self.last_pong_tm - self.last_ping_tm < 0
-                )
-                has_pong_arrived_too_late = (
-                    self.last_pong_tm - self.last_ping_tm > self.ping_timeout
-                )
-
-                if (
-                    self.last_ping_tm
-                    and has_timeout_expired
-                    and (
-                        has_pong_not_arrived_after_last_ping
-                        or has_pong_arrived_too_late
-                    )
-                ):
+            deadline = self._ping_deadline
+            if deadline is not None:
+                if deadline.expired:
                     raise WebSocketTimeoutException("ping/pong timed out")
+            elif (self.ping_timeout and self.last_ping_tm > self.last_pong_tm
+                  and time.time() - self.last_ping_tm > self.ping_timeout):
+                # The transport was already gone when the worker tried to ping.
+                raise WebSocketTimeoutException("ping/pong timed out")
             return True
 
         def closed(
@@ -655,6 +666,9 @@ class WebSocketApp:
         ) -> bool:
             if close_frame is None:
                 self.has_errored = True
+            deadline = self._ping_deadline
+            if deadline is not None and deadline.expired and isinstance(e, Exception):
+                e = WebSocketTimeoutException("ping/pong timed out")
             self._stop_ping_thread()
             self._callback(self.on_error, e)
 

@@ -2,7 +2,7 @@
 
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import octowebsocket as ws
 from octowebsocket.tests._concurrency import finish, isolated, worker
@@ -95,6 +95,17 @@ class ThreadSafetyTest(unittest.TestCase):
         with patch.object(self.sock, "_send", side_effect=[0, AssertionError("spin")]):
             with self.assertRaises(ws.WebSocketTimeoutException):
                 self.sock.send(b"test", 2)
+
+    @isolated()
+    def test_reentrant_close_during_ping_cancellation(self):
+        app = ws.WebSocketApp("ws://unused.invalid/")
+        app.sock = Mock(close_frame=None)
+        deadline = app._ping_deadline = Mock()
+        deadline.cancel.side_effect = app.close
+        closer = worker(app.close)
+        finish(closer)
+        deadline.cancel.assert_called_once()
+        self.assertIsNone(app.sock)
 
     @isolated()
     def test_many_close_callers_never_wait_for_each_other(self):

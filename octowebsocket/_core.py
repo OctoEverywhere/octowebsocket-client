@@ -19,6 +19,7 @@ from ._logging import debug, error, trace, isEnabledForError, isEnabledForTrace
 from ._socket import _validate_timeout, getdefaulttimeout, recv_into, send, sock_opt
 from ._ssl_compat import ssl
 from ._utils import NoLock
+from ._deadline import SocketDeadline
 from ._dispatcher import DispatcherBase, WrappedDispatcher
 
 """
@@ -140,6 +141,10 @@ class WebSocket:
     skip_utf8_validation: bool
         Skip utf8 validation.
     """
+
+    # OctoChange: the ordinary CLOSE reply timeout starts after the write.
+    # Limit the whole shutdown, including waits behind blocked readers/writers.
+    CLOSE_DEADLINE = 30.0
 
     def __init__(
         self,
@@ -652,8 +657,12 @@ class WebSocket:
         self._closing = True
         # A racing close() must still participate in the handshake until the
         # reply is on the wire. It must not close the descriptor under us.
-        self.send(struct.pack("!H", status) + reason_bytes, ABNF.OPCODE_CLOSE)
-        self.connected = False
+        deadline = SocketDeadline(self.sock, self.CLOSE_DEADLINE)
+        try:
+            self.send(struct.pack("!H", status) + reason_bytes, ABNF.OPCODE_CLOSE)
+        finally:
+            deadline.cancel()
+            self.connected = False
 
     def close(
         self,
@@ -672,17 +681,29 @@ class WebSocket:
             The reason to close in UTF-8.
         timeout: int or float
             Timeout until receive a close frame.
-            If None, it will wait forever until receive a close frame.
+            The total shutdown deadline still applies if this is None.
         """
-        if not self._close_owner.acquire(blocking=False):
+        # A second close must return immediately even if the first is blocked.
+        if not self._close_owner.acquire(blocking=False):  # pylint: disable=consider-using-with
             return
         try:
             if not self.connected:
+                # POSIX close alone may leave another thread waiting for the
+                # opening handshake until the (potentially very long) timeout.
+                if self.sock is not None:
+                    try:
+                        self.sock.shutdown(socket.SHUT_RDWR)
+                    except (OSError, AttributeError):
+                        pass
                 self.shutdown()
                 return
             if status < 0 or status >= ABNF.LENGTH_16:
                 raise ValueError("code is invalid range")
-            self._close_handshake(status, reason, timeout)
+            deadline = SocketDeadline(self.sock, self.CLOSE_DEADLINE)
+            try:
+                self._close_handshake(status, reason, timeout)
+            finally:
+                deadline.cancel()
         finally:
             self._close_owner.release()
 
