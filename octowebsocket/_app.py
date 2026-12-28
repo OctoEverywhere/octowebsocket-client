@@ -236,8 +236,9 @@ class WebSocketApp:
 
     def _start_ping_thread(self) -> None:
         self.last_ping_tm = self.last_pong_tm = float(0)
-        self.stop_ping = threading.Event()
-        self.ping_thread = threading.Thread(target=self._send_ping)
+        stop_ping = threading.Event()
+        self.stop_ping = stop_ping
+        self.ping_thread = threading.Thread(target=self._send_ping, args=(stop_ping,))
         self.ping_thread.daemon = True
         self.ping_thread.start()
 
@@ -246,33 +247,35 @@ class WebSocketApp:
             self.stop_ping.set()
         if self.ping_thread and self.ping_thread.is_alive():
             self.ping_thread.join(3)
-            # Handle thread leak - if thread doesn't terminate within timeout,
-            # force cleanup and log warning instead of abandoning the thread
             if self.ping_thread.is_alive():
+                # The worker keeps its own stop event and will exit when the blocked ping returns.
                 warning(
                     "Ping thread failed to terminate within 3 seconds, "
                     "forcing cleanup. Thread may be blocked."
                 )
-                # Force cleanup by clearing references even if thread is still alive
-                # The daemon thread will eventually be cleaned up by Python's GC
-                # but we prevent resource leaks by not holding references
 
         # Always clean up references regardless of thread state
         self.ping_thread = None
         self.stop_ping = None
         self.last_ping_tm = self.last_pong_tm = float(0)
 
-    def _send_ping(self) -> None:
-        if self.stop_ping is None:
+    def _send_ping(self, stop_ping: Optional[threading.Event] = None) -> None:
+        # OctoChange: teardown clears self.stop_ping, and a reconnect can replace it
+        # before a blocked ping returns. Always wait on this worker's original event.
+        if stop_ping is None:
+            stop_ping = self.stop_ping
+        if stop_ping is None or self.keep_running is False:
             return
-        if self.keep_running is False:
-            return
-        while not self.stop_ping.wait(self.ping_interval) and self.keep_running is True:
-            if self.sock:
+        while not stop_ping.wait(self.ping_interval) and self.keep_running is True:
+            sock = self.sock
+            # A reconnect may have completed just as the wait timed out.
+            if stop_ping is not self.stop_ping:
+                return
+            if sock:
                 self.last_ping_tm = time.time()
                 try:
                     debug("Sending ping")
-                    self.sock.ping(self.ping_payload)
+                    sock.ping(self.ping_payload)
                 except Exception as e:
                     debug(f"Failed to send ping: {e}")
 

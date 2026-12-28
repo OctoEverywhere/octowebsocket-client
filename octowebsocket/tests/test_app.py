@@ -41,6 +41,65 @@ TRACEABLE = True
 
 
 class WebSocketAppTest(unittest.TestCase):
+    def test_ping_worker_keeps_its_stop_event_after_teardown(self):
+        app = ws.WebSocketApp("ws://unused.invalid")
+        app.keep_running = True
+        event = Mock()
+        event.wait.side_effect = [False, True]
+        app.stop_ping = event
+        app.sock = Mock()
+        app.sock.ping.side_effect = lambda payload: app._stop_ping_thread()
+        app._send_ping(event)
+        self.assertIsNone(app.stop_ping)
+        app.sock.ping.assert_called_once_with(app.ping_payload)
+        self.assertEqual(event.wait.call_count, 2)
+        event.set.assert_called_once()
+
+    def test_old_ping_worker_does_not_use_reconnected_stop_event(self):
+        app = ws.WebSocketApp("ws://unused.invalid")
+        app.keep_running = True
+        old_event = Mock()
+        old_event.wait.return_value = True
+        app.stop_ping = Mock()
+        app.sock = Mock()
+        app._send_ping(old_event)
+        app.stop_ping.wait.assert_not_called()
+        app.sock.ping.assert_not_called()
+
+    def test_ping_worker_starts_after_join_timeout_and_reconnect(self):
+        app = ws.WebSocketApp("ws://unused.invalid")
+        app.keep_running = True
+        with patch("octowebsocket._app.threading.Thread") as thread:
+            app._start_ping_thread()
+            original = app.stop_ping
+            thread.return_value.is_alive.return_value = True
+            app._stop_ping_thread()
+            thread.return_value.join.assert_called_once_with(3)
+            self.assertTrue(original.is_set())
+
+        # Run the delayed worker only after a replacement connection is installed.
+        app.stop_ping = Mock()
+        app.sock = Mock()
+        worker = thread.call_args[1]
+        worker["target"](*worker["args"])
+        app.stop_ping.wait.assert_not_called()
+        app.sock.ping.assert_not_called()
+
+    def test_reconnect_as_ping_wait_expires(self):
+        app = ws.WebSocketApp("ws://unused.invalid")
+        app.keep_running = True
+        app.stop_ping = old_event = Mock()
+
+        def reconnect(_):
+            app.sock = Mock()
+            app.stop_ping = Mock()
+            return False
+
+        old_event.wait.side_effect = reconnect
+        app._send_ping(old_event)
+        app.sock.ping.assert_not_called()
+        app.stop_ping.wait.assert_not_called()
+
     class NotSetYet:
         """A marker class for signalling that a value hasn't been set yet."""
 
