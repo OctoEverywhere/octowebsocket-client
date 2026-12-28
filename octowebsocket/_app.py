@@ -164,6 +164,9 @@ class WebSocketApp:
         self.on_pong = on_pong
         self.on_cont_message = on_cont_message
         self.keep_running = False
+        # OctoChange: an async owner may cancel before run_forever even starts.
+        # The owner sets this once, before handing the app to the worker.
+        self.cancel_event: Optional[threading.Event] = None
         self.get_mask_key = get_mask_key
         self.sock: Optional[WebSocket] = None
         self.last_ping_tm = float(0)
@@ -438,14 +441,22 @@ class WebSocketApp:
             # Finally call the callback AFTER all teardown is complete
             self._callback(self.on_close, close_status_code, close_reason)
 
+        def cancelled() -> bool:
+            return not self.keep_running or (
+                self.cancel_event is not None and self.cancel_event.is_set()
+            )
+
         def initialize_socket(reconnecting: bool = False) -> None:
+            if cancelled():
+                teardown()
+                return
             if reconnecting and self.sock:
                 self.sock.shutdown()
 
             # Reset close frame to avoid stale data from previous connections
             self.last_close_frame = None
 
-            self.sock = WebSocket(
+            sock = self.sock = WebSocket(
                 self.get_mask_key,
                 sockopt=sockopt,
                 sslopt=sslopt,
@@ -455,11 +466,20 @@ class WebSocketApp:
                 dispatcher=dispatcher,
             )
 
-            self.sock.settimeout(getdefaulttimeout())
+            timeout = getdefaulttimeout()
+            # A dial or TLS handshake can still be inside the OS before close()
+            # can see a socket. Bound that stage for the cancellable relay clients.
+            dial_timeout = timeout
+            if self.cancel_event is not None:
+                dial_timeout = min(timeout, 30) if timeout is not None else 30
+            sock.settimeout(dial_timeout)
             try:
                 header = self.header() if callable(self.header) else self.header
+                if cancelled():
+                    teardown()
+                    return
 
-                self.sock.connect(
+                sock.connect(
                     self.url,
                     header=header,
                     cookie=self.cookie,
@@ -478,18 +498,32 @@ class WebSocketApp:
                     redirect_limit=redirect_limit,
                 )
 
+                # OctoChange: close() may have run before connect() published a
+                # transport. The delayed attempt still owns that transport.
+                if cancelled() or self.sock is not sock:
+                    sock.close()
+                    teardown()
+                    return
+                if dial_timeout != timeout:
+                    sock.settimeout(timeout)
                 info("Websocket connected")
 
                 if self.ping_interval:
                     self._start_ping_thread()
 
+                if cancelled():
+                    teardown()
+                    return
                 if reconnecting and self.on_reconnect:
                     self._callback(self.on_reconnect)
                 else:
                     self._callback(self.on_open)
 
                 assert dispatcher is not None
-                dispatcher.read(self.sock.sock, read, check)
+                if cancelled():
+                    teardown()
+                    return
+                dispatcher.read(sock.sock, read, check)
             except (
                 WebSocketConnectionClosedException,
                 ConnectionRefusedError,
@@ -497,18 +531,22 @@ class WebSocketApp:
                 SystemExit,
                 Exception,
             ) as e:
+                if cancelled() and isinstance(e, Exception):
+                    teardown()
+                    return
                 handleDisconnect(e)
 
         def read() -> bool:
-            if not self.keep_running:
+            if cancelled():
                 teardown()
                 return False
 
-            if self.sock is None:
+            sock = self.sock
+            if sock is None:
                 return False
 
             try:
-                op_code, frame = self.sock.recv_data_frame(True)
+                op_code, frame = sock.recv_data_frame(True)
             except (
                 WebSocketConnectionClosedException,
                 KeyboardInterrupt,
@@ -526,6 +564,9 @@ class WebSocketApp:
                 # Routing it through on_error would also start error recovery.
                 teardown(frame)
                 return False
+            elif cancelled() or self.sock is not sock:
+                # A previously started read can complete after close().
+                return False
             elif op_code == ABNF.OPCODE_PING:
                 self._callback(self.on_ping, frame.data)
             elif op_code == ABNF.OPCODE_PONG:
@@ -539,7 +580,8 @@ class WebSocketApp:
                 if op_code == ABNF.OPCODE_TEXT and not skip_utf8_validation:
                     data = data.decode("utf-8")
                 self._callback(self.on_data, data, frame.opcode, True)
-                self._callback(self.on_message, data)
+                if not cancelled():
+                    self._callback(self.on_message, data)
 
             return True
 
