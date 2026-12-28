@@ -35,8 +35,7 @@ setup(
     maintainer="quinndamerell",
     maintainer_email="support@homeway.io",
     license="Apache-2.0",
-    url="https://github.com/OctoEverywhere/octowebsocket-client.git",
-    download_url="https://github.com/OctoEverywhere/octowebsocket-client/releases",
+    url="https://github.com/OctoEverywhere/octowebsocket-client",
     python_requires=">=3.7",
     extras_require={
         "test": ["pytest", "websockets"],
@@ -63,7 +62,8 @@ setup(
     ],
     project_urls={
         "Documentation": "https://websocket-client.readthedocs.io/",
-        "Source": "https://github.com/OctoEverywhere/octowebsocket-client",
+        "Source": f"https://github.com/OctoEverywhere/octowebsocket-client/tree/octo-v{VERSION}",
+        "Changelog": f"https://github.com/OctoEverywhere/octowebsocket-client/blob/octo-v{VERSION}/ChangeLog",
     },
     keywords="octoeverywhere homeway",
     entry_points={

@@ -24,3 +24,4 @@
 # ================
 compliance/* linguist-vendored
 *.sh linguist-vendored
+upload.sh text eol=lf

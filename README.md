@@ -1,36 +1,41 @@
-[![docs](https://readthedocs.org/projects/websocket-client/badge/?style=flat)](https://websocket-client.readthedocs.io/)
-[![Build Status](https://github.com/websocket-client/websocket-client/actions/workflows/build.yml/badge.svg)](https://github.com/websocket-client/websocket-client/actions/workflows/build.yml)
-[![codecov](https://codecov.io/gh/websocket-client/websocket-client/branch/master/graph/badge.svg?token=pcXhUQwiL3)](https://codecov.io/gh/websocket-client/websocket-client)
-[![PyPI Downloads](https://pepy.tech/badge/websocket-client)](https://pepy.tech/project/websocket-client)
-[![PyPI version](https://img.shields.io/pypi/v/websocket_client)](https://pypi.org/project/websocket_client/)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
+# OctoWebSocket Client
 
+[![PyPI](https://img.shields.io/pypi/v/octowebsocket-client.svg)](https://pypi.org/project/octowebsocket-client/)
+[![Python versions](https://img.shields.io/pypi/pyversions/octowebsocket-client.svg)](https://pypi.org/project/octowebsocket-client/)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://www.apache.org/licenses/LICENSE-2.0)
 
-# OctoWebsocket-Client
+[OctoEverywhere](https://octoeverywhere.com/) and [Homeway](https://homeway.io/) use this
+fork of [websocket-client](https://github.com/websocket-client/websocket-client) for
+long-lived service connections and short-lived relays. It supports Python 3.7 and later,
+including older printer hosts. The library imports as `octowebsocket` so it can coexist
+with the upstream `websocket` module.
 
-This is a fork of `websocket-client` with a few very minor changes made for [OctoEverywhere.com](https://octoeverywhere.com) and [Homeway.io.](https://homeway.io)
+## Installation
 
-The goal is to keep the changes as small as possible, and to stay up to date as much as possible.
+```sh
+python -m pip install octowebsocket-client
+python -c "import octowebsocket; print(octowebsocket.__version__)"
+```
 
-Changes made: (in commit order)
-    - Added a flag on send to use a zero-value frame mask without XORing the payload, which gives us a 30% CPU reduction on Pi4
-    - Kept support for PY 3.7 and 3.8 because we need it for the Sonic Pad
-    - We had to rename the root folder `octowebsocket` to avoid conflicts.
-    - We had to remove some syntax not supported in 3.7.
-    - Make a small change in send_frame to avoid a slice that's not needed.
-    - Enabled PYlint and disabled a few warnings that aren't important to fix
-    - Added buffer optimizations to allow for passing buffer fragments to be sent and preventing buffer copies.
-    - Added logic to allow zero copy buffer reads
-    - Fixed a bug with handling the close packet
+For optional proxy and UTF-8 acceleration support, install
+`python -m pip install "octowebsocket-client[optional]"`.
+From a checkout, use `python -m pip install -e ".[test]"` for the local tests
+or `python -m pip install -e ".[docs]"` for the documentation.
 
+## What's new in 1.10.0
 
-## Updating the fork
+- Cancel a pending connection by assigning a `threading.Event` to
+  `WebSocketApp.cancel_event` before starting the worker. Use `close()` to stop an active connection.
+- A stale ping worker cannot send on a new connection. A stalled socket gets a
+  30-second shutdown deadline, even when another thread is reading or writing.
+- Buffer slices and text frames get stricter validation while binary relays retain
+  the fork's zero-copy reads and writes.
+- The fork includes upstream 1.10.0 and fixes through
+  [8f73b70](https://github.com/websocket-client/websocket-client/commit/8f73b70d829484aa72873e873178e3e0fdfdceb3)
+  from the 1.10.1 development branch.
 
-1. Fetch the upstream release tag and create a new branch from it, for example `git switch -c octo-1.10.0 v1.10.0`.
-2. Cherry-pick the fork commits in order from the previous release. For 1.10.0 the range was `v1.9.0..octo`. Keep the old branches intact for reference.
-3. Resolve upstream changes, verify the package version and run the tests.
-4. Push the new branch for review and check GitHub Actions before publishing with `upload.ps1`.
+See the [release notes](https://github.com/OctoEverywhere/octowebsocket-client/blob/octo-1.10.0/ChangeLog)
+and [maintainer instructions](https://github.com/OctoEverywhere/octowebsocket-client/blob/octo-1.10.0/RELEASING.md).
 
 ## Local reliability tests
 
@@ -47,45 +52,12 @@ because each socket pair uses a loopback TCP port. Race tests run in child proce
 with deadlines and stack dumps. Run the plugin wrapper tests separately with this
 checkout first on `PYTHONPATH` and verify the imported `octowebsocket.__file__`.
 
-Source Repo: https://github.com/websocket-client/websocket-client
+## API documentation
 
-# websocket-client
-
-websocket-client is a WebSocket client for Python. It provides access
-to low level APIs for WebSockets. websocket-client implements version
-[hybi-13](https://tools.ietf.org/html/draft-ietf-hybi-thewebsocketprotocol-13)
-of the WebSocket protocol. This client does not currently support the
-permessage-deflate extension from
-[RFC 7692](https://tools.ietf.org/html/rfc7692).
-
-## Documentation
-
-This project's documentation can be found at
-[https://websocket-client.readthedocs.io/](https://websocket-client.readthedocs.io/)
-
-## Contributing
-
-Please see the [contribution guidelines](https://github.com/websocket-client/websocket-client/blob/master/CONTRIBUTING.md)
-
-## Installation
-
-You can use `pip install websocket-client` to install, or `pip install -e .`
-to install from a local copy of the code. This module is tested on Python 3.10+.
-
-There are several optional dependencies that can be installed to enable
-specific websocket-client features.
-- To install `python-socks` for proxy usage and `wsaccel` for a minor performance boost, use:
- `pip install websocket-client[optional]`
-- To install `websockets` to run unit tests using the local echo server, use:
- `pip install websocket-client[test]`
-- To install `Sphinx` and `sphinx_rtd_theme` to build project documentation, use:
- `pip install websocket-client[docs]`
-
-While not a strict dependency, [rel](https://github.com/bubbleboy14/registeredeventlistener)
-can run multiple `WebSocketApp` instances in one event loop. Install rel with `pip install rel`.
-It is not required for automatic reconnection with the built-in dispatcher.
-
-Footnote: Some shells, such as zsh, require you to escape the `[` and `]` characters with a `\`.
+The [upstream documentation](https://websocket-client.readthedocs.io/) covers the
+common API. Replace `import websocket` with `import octowebsocket as websocket`
+when following upstream examples. This library does not implement
+[permessage-deflate](https://tools.ietf.org/html/rfc7692).
 
 ## Usage Tips
 
@@ -140,7 +112,7 @@ This example uses the built-in dispatcher and waits five seconds before
 reconnecting.
 
 ```python
-import websocket
+import octowebsocket as websocket
 
 def on_message(ws, message):
     print(message)
@@ -172,7 +144,7 @@ immediately when done. For example, if you want to confirm that a WebSocket
 server is running and responds properly to a specific request.
 
 ```python
-from websocket import create_connection
+from octowebsocket import create_connection
 
 ws = create_connection("ws://echo.websocket.events/")
 print(ws.recv())

@@ -1,6 +1,19 @@
 ChangeLog
 ============
 
+OctoWebSocket Client 1.10.0
+--------------------------
+
+- Update the fork from 1.9.1 to upstream websocket-client 1.10.0. Keep Python 3.7+ support, buffer slices and the optional zero mask for relay traffic.
+- Add WebSocketApp.cancel_event for callers that cancel a queued connection before run_forever starts. Avoid late open callbacks and pings on a replacement connection.
+- Serialize CLOSE with pending sends, share the peer's CLOSE reply with concurrent readers and interrupt stalled socket shutdown after 30 seconds.
+- Detect stalled reads while waiting for a pong. Validate buffer offsets, lengths and UTF-8 text without copying binary relay payloads.
+- Include fixes from the upstream 1.10.1 development branch through 8f73b70 for redirects, headers, proxies, TLS, short writes, disconnects and reconnects.
+- Add local regression tests for concurrent shutdown, rapid connection turnover, TLS disconnects and resource cleanup.
+
+Upstream websocket-client history
+---------------------------------
+
 - 1.10.0
   - Raise `WebSocketTimeoutException` instead of returning 0 when `send()` times out writing (91abd2d)
   - Close retry selectors in `send()`/`recv()` when registration or waiting fails (66dd6f1)
