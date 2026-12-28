@@ -673,8 +673,12 @@ class WebSocketAppTest(unittest.TestCase):
         app.run_forever(ping_interval=2, ping_timeout=1, reconnect=3)
 
         self.assertEqual(pong_count, 2)
-        self.assertIsInstance(exc, ws.WebSocketTimeoutException)
-        self.assertEqual(str(exc), "ping/pong timed out")
+        if os.name == "nt" and isinstance(exc, OSError):
+            # Windows select() can report the closed socket before the ping timeout.
+            self.assertEqual(exc.winerror, 10038)  # WSAENOTSOCK
+        else:
+            self.assertIsInstance(exc, ws.WebSocketTimeoutException)
+            self.assertEqual(str(exc), "ping/pong timed out")
 
     def test_dispatcher_selection_default(self):
         """Test default dispatcher selection"""
@@ -755,7 +759,7 @@ class WebSocketAppUnitTests(unittest.TestCase):
                 self.return_value = return_value
                 self.calls = []
 
-            def send(self, data, opcode):
+            def send(self, data, opcode, *args):
                 self.calls.append((data, opcode))
                 return self.return_value
 
@@ -891,14 +895,10 @@ class WebSocketAppUnitTests(unittest.TestCase):
                         app.stop_ping
                     )
 
-                    with (
-                        mock.patch("octowebsocket._app.WebSocket", return_value=sock),
-                        mock.patch(
-                            "octowebsocket._app.Dispatcher.read", side_effect=read_once
-                        ),
-                        mock.patch(
-                            "octowebsocket._app.threading.Thread", return_value=ping_thread
-                        ),
+                    with mock.patch("octowebsocket._app.WebSocket", return_value=sock), mock.patch(
+                        "octowebsocket._app.Dispatcher.read", side_effect=read_once
+                    ), mock.patch(
+                        "octowebsocket._app.threading.Thread", return_value=ping_thread
                     ):
                         with self.assertRaises(KeyboardInterrupt) as caught:
                             app.run_forever(
@@ -931,12 +931,9 @@ class WebSocketAppUnitTests(unittest.TestCase):
                 dispatcher = mock.Mock()
                 dispatcher.timeout.side_effect = interrupt
 
-                with (
-                    mock.patch("octowebsocket._app.WebSocket", return_value=sock),
-                    mock.patch(
-                        "octowebsocket._dispatcher.time.sleep", side_effect=interrupt
-                    ) as sleep,
-                ):
+                with mock.patch("octowebsocket._app.WebSocket", return_value=sock), mock.patch(
+                    "octowebsocket._dispatcher.time.sleep", side_effect=interrupt
+                ) as sleep:
                     with self.assertRaises(KeyboardInterrupt) as caught:
                         app.run_forever(
                             dispatcher=dispatcher if custom_dispatcher else None,
@@ -1011,9 +1008,8 @@ class WebSocketAppUnitTests(unittest.TestCase):
 
                 dispatcher = mock.Mock()
                 dispatcher.read.side_effect = read_once
-                with (
-                    mock.patch("octowebsocket._app.WebSocket", return_value=sock),
-                    mock.patch("octowebsocket._app.Dispatcher.read", side_effect=read_once),
+                with mock.patch("octowebsocket._app.WebSocket", return_value=sock), mock.patch(
+                    "octowebsocket._app.Dispatcher.read", side_effect=read_once
                 ):
                     result = app.run_forever(
                         dispatcher=dispatcher if custom_dispatcher else None,

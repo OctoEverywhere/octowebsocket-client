@@ -179,6 +179,21 @@ class SocketTest(unittest.TestCase):
             with self.assertRaises(WebSocketTimeoutException):
                 recv_into(mock_sock, bytearray(100))
 
+    def test_recv_into_would_block_raises_timeout(self):
+        for timeout in (0, 1):
+            with self.subTest(timeout=timeout):
+                sock = Mock()
+                sock.gettimeout.return_value = timeout
+                sock.recv_into.side_effect = [
+                    BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"),
+                    SSLWantReadError(),
+                ]
+                with patch("selectors.DefaultSelector") as selector:
+                    selector.return_value.__enter__.return_value.select.return_value = [object()]
+                    with self.assertRaises(WebSocketTimeoutException):
+                        recv_into(sock, bytearray(8))
+                self.assertEqual(sock.recv_into.call_count, 1 if timeout == 0 else 2)
+
     def test_recv_line(self):
         """Test recv_line functionality"""
         mock_sock = Mock()

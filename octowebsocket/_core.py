@@ -519,8 +519,9 @@ class WebSocket:
         with self.readlock:
             opcode, data = self.recv_data()
         if opcode == ABNF.OPCODE_TEXT:
-            data_received: Union[bytes, str] = data
-            if isinstance(data_received, bytes):
+            # OctoChange: unmasked text arrives in the bytearray filled by recv_into.
+            data_received: Union[bytes, bytearray, str] = data
+            if isinstance(data_received, (bytes, bytearray)):
                 return data_received.decode("utf-8")
             elif isinstance(data_received, str):
                 return data_received
@@ -724,8 +725,8 @@ class WebSocket:
         """
         if self.sock:
             try:
-                # Check if socket is still open before closing
-                if not self.sock._closed:
+                # Some socket wrappers do not expose the standard socket's _closed flag.
+                if not getattr(self.sock, "_closed", False):
                     self.sock.close()
             except (OSError, AttributeError):
                 # Socket already closed or invalid file descriptor - this can happen

@@ -25,12 +25,12 @@ Changes made: (in commit order)
     - Fixed a bug with handling the close packet
 
 
-To Update:
-    - Git pull to a release version commit
-    - Rebase our octo branch on top of it.
-    - Search for the current version string and update all instances.
-    - Commit the changes, allow the GitHub Actions to run and turn green.
-    - Run the uplaod.ps1
+## Updating the fork
+
+1. Fetch the upstream release tag and create a new branch from it, for example `git switch -c octo-1.10.0 v1.10.0`.
+2. Cherry-pick the fork commits in order from the previous release. For 1.10.0 the range was `v1.9.0..octo`. Keep the old branches intact for reference.
+3. Resolve upstream changes, verify the package version and run the tests.
+4. Push the new branch for review and check GitHub Actions before publishing with `upload.ps1`.
 
 Source Repo: https://github.com/websocket-client/websocket-client
 
@@ -113,10 +113,13 @@ is optional. It is useful for running multiple `WebSocketApp` instances in a
 shared event loop; see the [multiple connections example](https://websocket-client.readthedocs.io/en/latest/examples.html#dispatching-multiple-websocketapps).
 
 `run_forever` provides event-based connection controls using callbacks like
-`on_message` and `on_error`. On the current version, a non-zero `reconnect`
+`on_message` and `on_error`. In upstream websocket-client, a non-zero `reconnect`
 also retries after a WebSocket close frame, including a normal close (code
 1000). Set `reconnect=0` to disable automatic reconnection, or call `ws.close()`
 to stop the application.
+
+In this fork, a peer close frame calls `on_close` and stops the loop.
+Homeway and OctoEverywhere handle reconnection themselves.
 
 This example uses the built-in dispatcher and waits five seconds before
 reconnecting.

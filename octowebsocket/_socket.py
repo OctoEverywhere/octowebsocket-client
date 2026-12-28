@@ -42,11 +42,6 @@ if hasattr(socket, "TCP_KEEPCNT"):
     DEFAULT_SOCKET_OPTION.append((socket.SOL_TCP, socket.TCP_KEEPCNT, 3))
 MAX_LINE_BYTES = 65536
 
-# Raised by a retried recv()/send() whose socket the selector reported ready
-# but which still cannot make progress. BlockingIOError covers EAGAIN and
-# EWOULDBLOCK; a TLS socket may want either direction on either call.
-_WOULD_BLOCK = (BlockingIOError, SSLWantReadError, SSLWantWriteError)
-
 _default_timeout = None
 
 __all__ = [
@@ -141,7 +136,9 @@ def recv(sock: socket.socket, bufsize: int) -> bytes:
         if r:
             try:
                 return sock.recv(bufsize)
-            except _WOULD_BLOCK as e:
+            except (BlockingIOError, SSLWantReadError, SSLWantWriteError) as e:
+                # BlockingIOError covers EAGAIN and EWOULDBLOCK. A TLS socket may
+                # want either direction on a retried recv, recv_into or send.
                 # Ready but still nothing to read (e.g. a partial TLS record on
                 # a non-blocking socket): a timeout, not a raw socket error.
                 raise WebSocketTimeoutException(
@@ -206,7 +203,7 @@ def recv_into(sock: socket.socket, buffer: Union[bytearray, memoryview]) -> int:
             bytes_read = sock.recv_into(buffer)
         else:
             bytes_read = _recv()
-    except _WOULD_BLOCK as e:
+    except (BlockingIOError, SSLWantReadError, SSLWantWriteError) as e:
         # Either the socket is nonblocking or readiness changed before the retry.
         raise WebSocketTimeoutException("Connection timed out waiting for data") from e
     except TimeoutError:
@@ -270,7 +267,7 @@ def send(sock: socket.socket, data: Union[bytes, str]) -> int:
         if w:
             try:
                 return sock.send(data)
-            except _WOULD_BLOCK as e:
+            except (BlockingIOError, SSLWantReadError, SSLWantWriteError) as e:
                 raise WebSocketTimeoutException(
                     "Connection timed out waiting to send data"
                 ) from e

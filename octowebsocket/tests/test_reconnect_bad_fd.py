@@ -61,10 +61,10 @@ class ReconnectBadFileDescriptorTest(unittest.TestCase):
         ws.sock = mock_sock
         ws.connected = True
 
-        # shutdown() should handle AttributeError gracefully
+        # A socket without the optional flag still needs to be closed.
         ws.shutdown()
+        mock_sock.close.assert_called_once_with()
 
-        # Verify cleanup happened despite AttributeError
         self.assertIsNone(ws.sock)
         self.assertFalse(ws.connected)
 

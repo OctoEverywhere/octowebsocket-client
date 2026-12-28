@@ -218,7 +218,7 @@ class IsNoProxyHostTest(unittest.TestCase):
     def test_hostname_match_domain_leading_dot_no_substring_match(self):
         # A ".domain" entry must match the domain and its subdomains only,
         # not an unrelated host that happens to end with the same substring.
-        self.assertTrue(_is_no_proxy_host("octowebsocket.org", [".websocket.org"]))
+        self.assertTrue(_is_no_proxy_host("websocket.org", [".websocket.org"]))
         self.assertTrue(_is_no_proxy_host("my.websocket.org", [".websocket.org"]))
         self.assertFalse(_is_no_proxy_host("evilwebsocket.org", [".websocket.org"]))
         self.assertFalse(_is_no_proxy_host("notexample.com", [".example.com"]))
@@ -229,30 +229,30 @@ class IsNoProxyHostTest(unittest.TestCase):
     def test_hostname_match_domain_without_leading_dot(self):
         """Test that domains without leading dots work like urllib (fixes issues #968, #1005)"""
         # Test domain matching without leading dots - should match subdomains
-        self.assertTrue(_is_no_proxy_host("any.websocket.org", ["octowebsocket.org"]))
-        self.assertTrue(_is_no_proxy_host("my.other.websocket.org", ["octowebsocket.org"]))
+        self.assertTrue(_is_no_proxy_host("any.websocket.org", ["websocket.org"]))
+        self.assertTrue(_is_no_proxy_host("my.other.websocket.org", ["websocket.org"]))
         self.assertTrue(
-            _is_no_proxy_host("octowebsocket.org", ["octowebsocket.org"])
+            _is_no_proxy_host("websocket.org", ["websocket.org"])
         )  # Exact match
-        self.assertFalse(_is_no_proxy_host("octowebsocket.com", ["octowebsocket.org"]))
+        self.assertFalse(_is_no_proxy_host("websocket.com", ["websocket.org"]))
         self.assertFalse(
-            _is_no_proxy_host("notwebsocket.org", ["octowebsocket.org"])
+            _is_no_proxy_host("notwebsocket.org", ["websocket.org"])
         )  # Should not match partial
 
         # Test mixed formats work together
         self.assertTrue(
-            _is_no_proxy_host("sub.example.com", ["octowebsocket.org", "example.com"])
+            _is_no_proxy_host("sub.example.com", ["websocket.org", "example.com"])
         )
         self.assertTrue(
-            _is_no_proxy_host("sub.websocket.org", ["octowebsocket.org", "example.com"])
+            _is_no_proxy_host("sub.websocket.org", ["websocket.org", "example.com"])
         )
 
         # Test with environment variable
-        os.environ["no_proxy"] = "octowebsocket.org"
+        os.environ["no_proxy"] = "websocket.org"
         self.assertTrue(_is_no_proxy_host("any.websocket.org", None))
         self.assertTrue(_is_no_proxy_host("my.other.websocket.org", None))
-        self.assertTrue(_is_no_proxy_host("octowebsocket.org", None))
-        self.assertFalse(_is_no_proxy_host("octowebsocket.com", None))
+        self.assertTrue(_is_no_proxy_host("websocket.org", None))
+        self.assertFalse(_is_no_proxy_host("websocket.com", None))
 
         # Test mixed formats in environment
         os.environ["no_proxy"] = "example.com, .websocket.org"
@@ -557,8 +557,8 @@ class ProxyInfoTest(unittest.TestCase):
         """httpoxy: under CGI (REQUEST_METHOD set) HTTP_PROXY can come from the
         client's Proxy: header, so only the lowercase variable is honored."""
         host = "echo.websocket.events"
-        with patch.dict(os.environ, {"HTTP_PROXY": "http://evil:3128/"}):
-            os.environ.pop("REQUEST_METHOD", None)
+        # Use a case-sensitive mapping even on Windows. The next test covers Windows semantics.
+        with patch("os.environ", {"HTTP_PROXY": "http://evil:3128/"}):
             self.assertEqual(get_proxy_info(host, False), ("evil", 3128, None))
 
             os.environ["REQUEST_METHOD"] = "GET"

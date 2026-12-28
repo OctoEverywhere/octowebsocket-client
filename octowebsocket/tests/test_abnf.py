@@ -325,11 +325,18 @@ class ABNFTest(unittest.TestCase):
         first = fb.recv_strict(4)
         self.assertEqual(first, b"abcd")
         # The extra bytes should stay buffered for the next strict read
-        self.assertEqual(fb.recv_buffer, [b"ef"])
+        self.assertEqual(fb.recv_buffer, b"ef")
 
         second = fb.recv_strict(2)
         self.assertEqual(second, b"ef")
-        self.assertEqual(fb.recv_buffer, [])
+        self.assertEqual(fb.recv_buffer, b"")
+
+    def test_legacy_recv_can_return_multiple_frames(self):
+        recv = mock.Mock(side_effect=[b"\x81\x01a\x82\x01b"])
+        fb = frame_buffer(recv, skip_utf8_validation=True)
+        self.assertEqual(fb.recv_frame().data, b"a")
+        self.assertEqual(fb.recv_frame().data, b"b")
+        recv.assert_called_once()
 
     def test_recv_strict_handles_none_and_non_bytes(self):
         calls_none = [b"ab", None, b"cd"]

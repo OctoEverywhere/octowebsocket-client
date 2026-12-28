@@ -228,6 +228,10 @@ class WebSocketTest(unittest.TestCase):
         data = sock.recv()
         self.assertEqual(data, "Hello")
 
+        # An unmasked server frame keeps the bytearray from recv_into.
+        s.add_packet(b"\x81\x03\xe2\x82\xac")
+        self.assertEqual(sock.recv(), "\u20ac")
+
     @unittest.skipUnless(TEST_WITH_INTERNET, "Internet-requiring tests are disabled")
     def test_iter(self):
         count = 2
@@ -948,7 +952,7 @@ class WebSocketCoreUnitTests(unittest.TestCase):
         self.assertIs(sock.sock, second_socket)
         first_socket.close.assert_called_once()
         self.assertEqual(
-            [call.args[0] for call in connect_mock.call_args_list],
+            [call[0][0] for call in connect_mock.call_args_list],
             ["ws://origin", "ws://redirect"],
         )
         self.assertEqual(handshake_mock.call_count, 2)
@@ -986,13 +990,13 @@ class WebSocketCoreUnitTests(unittest.TestCase):
             )
 
         first, redirected = handshake_mock.call_args_list
-        self.assertEqual(first.kwargs["host"], "a.internal")
-        self.assertNotIn("cookie", redirected.kwargs)
-        self.assertNotIn("host", redirected.kwargs)
-        self.assertEqual(redirected.kwargs["header"], ["X-Custom: v"])
+        self.assertEqual(first[1]["host"], "a.internal")
+        self.assertNotIn("cookie", redirected[1])
+        self.assertNotIn("host", redirected[1])
+        self.assertEqual(redirected[1]["header"], ["X-Custom: v"])
         # hop 2 announces the redirect target, not the original authority
         hop2_headers, _ = _get_handshake_headers(
-            "/", "ws://redirect", "redirect", 80, redirected.kwargs
+            "/", "ws://redirect", "redirect", 80, redirected[1]
         )
         self.assertEqual(
             [h for h in hop2_headers if h.startswith("Host")], ["Host: redirect"]
@@ -1030,7 +1034,7 @@ class WebSocketCoreUnitTests(unittest.TestCase):
             )
 
         redirected = handshake_mock.call_args_list[1]
-        self.assertEqual(redirected.kwargs["header"], {"X-Custom": "v"})
+        self.assertEqual(redirected[1]["header"], {"X-Custom": "v"})
 
     def test_connect_same_authority_redirect_keeps_credentials(self):
         sock = ws.WebSocket()
@@ -1059,9 +1063,9 @@ class WebSocketCoreUnitTests(unittest.TestCase):
             )
 
         redirected = handshake_mock.call_args_list[1]
-        self.assertEqual(redirected.kwargs["header"], ["Authorization: Bearer t"])
-        self.assertEqual(redirected.kwargs["cookie"], "session=abc")
-        self.assertEqual(redirected.kwargs["host"], "a.internal")
+        self.assertEqual(redirected[1]["header"], ["Authorization: Bearer t"])
+        self.assertEqual(redirected[1]["cookie"], "session=abc")
+        self.assertEqual(redirected[1]["host"], "a.internal")
 
     def test_connect_redirect_limit_exhausted_raises(self):
         sock = ws.WebSocket()
@@ -1123,7 +1127,7 @@ class WebSocketCoreUnitTests(unittest.TestCase):
                 sock.connect("wss://origin/", redirect_limit=2)
 
         self.assertEqual(
-            [call.args[0] for call in connect_mock.call_args_list], ["wss://origin/"]
+            [call[0][0] for call in connect_mock.call_args_list], ["wss://origin/"]
         )
         first_socket.close.assert_called_once()
         self.assertFalse(sock.connected)
@@ -1175,7 +1179,7 @@ class WebSocketCoreUnitTests(unittest.TestCase):
 
         self.assertTrue(sock.connected)
         self.assertEqual(
-            [call.args[0] for call in connect_mock.call_args_list],
+            [call[0][0] for call in connect_mock.call_args_list],
             ["ws://origin/", "wss://redirect/"],
         )
 

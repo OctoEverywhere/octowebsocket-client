@@ -391,6 +391,8 @@ class frame_buffer:
     ) -> None:
         self.recv = recv_into_fn
         self.recv_into = recv_into_fn
+        # A legacy recv callback may return data for more than one frame.
+        self.recv_buffer = bytearray()
         self.skip_utf8_validation = skip_utf8_validation
         # Set once the stream has lost frame sync; see _lose_sync().
         self.sync_error: Optional[str] = None
@@ -401,7 +403,6 @@ class frame_buffer:
         self.header: Optional[tuple] = None
         self.length: Optional[int] = None
         self.mask_value: Optional[Union[bytes, bytearray, str]] = None
-        self.recv_buffer = bytearray()
 
     def needs_header(self) -> bool:
         return self.header is None
@@ -454,6 +455,7 @@ class frame_buffer:
         # intermediaries see as one frame's data. Fail the connection instead
         # (RFC 6455 7.1.7): this read and every later one raise.
         self.clear()
+        self.recv_buffer.clear()
         self.sync_error = message
         raise WebSocketProtocolException(message)
 
@@ -534,22 +536,28 @@ class frame_buffer:
                     recv_so_far_bytes : recv_so_far_bytes + this_read_size_bytes
                 ]
                 try:
-                    read_result = self.recv_into(chunk_view)
-                except TypeError:
-                    # Backward-compatible path for legacy recv(size)->bytes callables.
-                    read_result = self.recv(this_read_size_bytes)
+                    try:
+                        read_result = self.recv_into(chunk_view)
+                    except TypeError:
+                        # Backward-compatible path for legacy recv(size)->bytes callables.
+                        read_result = self.recv(this_read_size_bytes)
                 except Exception:
                     if recv_so_far_bytes:
-                        self.recv_buffer = (
-                            bytearray(buffer[:recv_so_far_bytes]) + self.recv_buffer
-                        )
+                        self.recv_buffer[:0] = view[:recv_so_far_bytes]
                     raise
 
                 if isinstance(read_result, int):
                     bytes_read = read_result
+                elif isinstance(read_result, (bytes, bytearray, memoryview)):
+                    # OctoChange: recv_into writes directly into our view. Only legacy recv
+                    # callbacks can return more data than we asked for, including the next frame.
+                    bytes_read = min(len(read_result), this_read_size_bytes)
+                    chunk_view[:bytes_read] = read_result[:bytes_read]
+                    if bytes_read < len(read_result):
+                        self.recv_buffer.extend(read_result[bytes_read:])
                 else:
-                    bytes_read = len(read_result)
-                    chunk_view[:bytes_read] = read_result
+                    # Match upstream when a legacy callback stops returning bytes.
+                    return buffer[:recv_so_far_bytes]
 
                 if bytes_read == 0:
                     raise WebSocketConnectionClosedException(
