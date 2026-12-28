@@ -32,6 +32,21 @@ Changes made: (in commit order)
 3. Resolve upstream changes, verify the package version and run the tests.
 4. Push the new branch for review and check GitHub Actions before publishing with `upload.ps1`.
 
+## Local reliability tests
+
+From the repository root, run `python -m unittest discover -s octowebsocket/tests -t .`.
+Leave `TEST_WITH_INTERNET` unset. For additional local echo cases, install
+`websockets`, start `python octowebsocket/tests/echo-server.py` in a separate terminal
+and set `LOCAL_WS_SERVER_PORT=8765` in the test terminal. The TLS tests use a temporary
+loopback certificate and need the `openssl` executable.
+
+Set `OCTOWS_STRESS=1` for the full short stress run. This repeats connection churn,
+forced drops and shutdown races, including 25 concurrent clients alongside a
+persistent connection. Run the full counts on one Windows interpreter at a time
+because each socket pair uses a loopback TCP port. Race tests run in child processes
+with deadlines and stack dumps. Run the plugin wrapper tests separately with this
+checkout first on `PYTHONPATH` and verify the imported `octowebsocket.__file__`.
+
 Source Repo: https://github.com/websocket-client/websocket-client
 
 # websocket-client
