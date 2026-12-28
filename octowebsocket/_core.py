@@ -419,7 +419,7 @@ class WebSocket:
             If there's enough room at the front of the buffer to append the websocket frame header this will avoid a buffer copy.
         data_msg_length_bytes: int
             Optional - The size of the data in the buffer send.
-            If not specified, the full buffer length is assumed to be the message size.
+            Defaults to all remaining bytes after data_start_offset_bytes.
         """
 
         frame = ABNF.create_frame(payload, opcode, use_frame_mask=use_frame_mask, data_start_offset_bytes=data_start_offset_bytes, data_msg_length_bytes=data_msg_length_bytes)
@@ -580,6 +580,8 @@ class WebSocket:
                 if not self.cont_frame.is_building() and frame.fin:
                     if frame.opcode == ABNF.OPCODE_CONT:
                         raise WebSocketProtocolException("Illegal frame")
+                    if frame.opcode == ABNF.OPCODE_TEXT and not self.cont_frame.skip_utf8_validation:
+                        self.cont_frame.validate_text(frame.data)
                     return frame.opcode, frame
 
                 # Otherwise, we need to validate and add the frame to the cont_frame.

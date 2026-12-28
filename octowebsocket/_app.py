@@ -204,7 +204,7 @@ class WebSocketApp:
             The `data` buffer type must be an bytearray or memoryview for this to work.
         data_msg_length_bytes: int
             Optional - The size of the data in the buffer send.
-            If not specified, the full buffer length is assumed to be the message size.
+            Defaults to all remaining bytes after data_start_offset_bytes.
         """
 
         if not self.sock or self.sock.send(data, opcode, use_frame_mask, data_start_offset_bytes, data_msg_length_bytes) == 0:

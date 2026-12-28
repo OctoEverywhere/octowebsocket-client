@@ -157,7 +157,7 @@ class ABNF:
         rsv3: int = 0,
         opcode: int = OPCODE_TEXT,
         mask_value: int = 1,
-        data: Optional[Union[str, bytes]] = "",
+        data: Optional[Union[str, bytes, bytearray, memoryview]] = "",
         data_start_offset_bytes: Union[int, None] = None,
         data_msg_length_bytes: Union[int, None] = None,
         mask_payload_data: bool = True,
@@ -173,9 +173,19 @@ class ABNF:
         self.mask_value = mask_value
         if data is None:
             data = ""
+        if isinstance(data, memoryview):
+            # The wire length and offsets count bytes. A strided view also needs
+            # a contiguous backing buffer before it can be passed to socket.send.
+            if not data.c_contiguous:
+                data = data.tobytes()
+            elif data.ndim != 1 or data.format != "B":
+                data = data.cast("B")
         self.data = data
         self.data_start_offset_bytes = 0 if data_start_offset_bytes is None else data_start_offset_bytes
-        self.data_msg_length_bytes = len(self.data) if data_msg_length_bytes is None else data_msg_length_bytes
+        self.data_msg_length_bytes = (
+            len(data) - self.data_start_offset_bytes
+            if data_msg_length_bytes is None else data_msg_length_bytes
+        )
         self.get_mask_key = os.urandom
         self.mask_payload_data = mask_payload_data
 
@@ -228,7 +238,7 @@ class ABNF:
         return f"fin={self.fin} opcode={self.opcode} data={data_repr}"
 
     @staticmethod
-    def create_frame(data: Union[bytes, str], opcode: int, fin: int = 1, use_frame_mask: bool = True, data_start_offset_bytes: Union[int, None] = None, data_msg_length_bytes: Union[int, None] = None) -> "ABNF":
+    def create_frame(data: Union[bytes, bytearray, memoryview, str], opcode: int, fin: int = 1, use_frame_mask: bool = True, data_start_offset_bytes: Union[int, None] = None, data_msg_length_bytes: Union[int, None] = None) -> "ABNF":
         """
         Create frame to send text, binary and other data.
 
@@ -245,6 +255,10 @@ class ABNF:
         use_frame_mask: bool
             Whether to xor the payload data with a random websocket mask.
             When False, a zero-value mask key is still emitted in the frame.
+        data_start_offset_bytes: int
+            First payload byte in the buffer, after any reserved header space.
+        data_msg_length_bytes: int
+            Payload size. Defaults to all bytes remaining after the offset.
         """
         if opcode == ABNF.OPCODE_TEXT and isinstance(data, str):
             if data_start_offset_bytes is not None:
@@ -284,6 +298,14 @@ class ABNF:
             self.data_start_offset_bytes = 0
             self.data_msg_length_bytes = len(self.data)
 
+        # Reject invalid ranges before writing anything into the caller's buffer.
+        # A Python slice would silently truncate a payload larger than the buffer.
+        if (
+            self.data_start_offset_bytes < 0
+            or self.data_msg_length_bytes < 0
+            or self.data_start_offset_bytes + self.data_msg_length_bytes > len(self.data)
+        ):
+            raise ValueError("Frame payload range is outside the buffer")
         if self.data_msg_length_bytes >= ABNF.LENGTH_63:
             raise ValueError("data is too long")
 
@@ -303,19 +325,19 @@ class ABNF:
             frame_header += chr(self.mask_value << 7 | 0x7F).encode("latin-1")
             frame_header += struct.pack("!Q", self.data_msg_length_bytes)
 
-        # If the data needs to be masked, mask it. This needs to be done because some servers will not accept non-masked payloads.
         if self.mask_value:
-            # We must use either the real mask or just zero, if just zero we can skip the masking step and just prepend the zero mask key to the data.
-            mask_key = self.get_mask_key(4) if self.mask_payload_data else b"\x00\x00\x00\x00"
-            if self.mask_payload_data or not self._prepend(mask_key):
-                self.data = self._get_masked(mask_key, mask_data=self.mask_payload_data)
+            if self.mask_payload_data:
+                self.data = self._get_masked(self.get_mask_key(4))
                 self.data_start_offset_bytes = 0
                 self.data_msg_length_bytes = len(self.data)
+            else:
+                # OctoChange: prepend the header and zero key in a single write.
+                # A copy fallback must leave the caller's entire buffer intact.
+                frame_header += b"\x00\x00\x00\x00"
 
-        # Try to add prepend the frame header if there's enough room at the front of the data buffer.
         if not self._prepend(frame_header):
-            # Otherwise, copy the data to a new buffer.
-            self.data = frame_header + bytes(self._get_payload())
+            start = self.data_start_offset_bytes
+            self.data = frame_header + memoryview(self.data)[start:start + self.data_msg_length_bytes]
             self.data_start_offset_bytes = 0
             self.data_msg_length_bytes = len(self.data)
 
@@ -324,7 +346,7 @@ class ABNF:
 
     def _prepend(self, prefix: bytes) -> bool:
         prefix_len = len(prefix)
-        if prefix_len > self.data_start_offset_bytes or isinstance(self.data, str):
+        if prefix_len > self.data_start_offset_bytes or isinstance(self.data, (str, bytes)):
             return False
 
         start_offset_bytes = self.data_start_offset_bytes - prefix_len
@@ -610,6 +632,12 @@ class continuous_frame:
     def is_fire(self, frame: ABNF) -> Union[bool, int]:
         return frame.fin or self.fire_cont_frame
 
+    @staticmethod
+    def validate_text(data: Union[str, bytes, bytearray]) -> None:
+        # Only validate complete messages. A code point can straddle frames.
+        if not validate_utf8(data):
+            raise WebSocketPayloadException("Invalid UTF-8 text payload")
+
     def extract(self, frame: ABNF) -> tuple:
         data = self.cont_data
         if data is None:
@@ -618,14 +646,6 @@ class continuous_frame:
         self.cont_data = None
         if self.fire_cont_frame:
             return data[0], frame
-        if (
-            not self.fire_cont_frame
-            and data is not None
-            and data[0] == ABNF.OPCODE_TEXT
-            and not self.skip_utf8_validation
-            and not validate_utf8(frame.data)
-        ):
-            raise WebSocketPayloadException(f"cannot decode: {repr(frame.data)}")
-        if data is None:
-            raise WebSocketProtocolException("No continuation data available")
+        if data[0] == ABNF.OPCODE_TEXT and not self.skip_utf8_validation:
+            self.validate_text(frame.data)
         return data[0], frame

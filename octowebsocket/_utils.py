@@ -34,9 +34,11 @@ try:
     # strings.
     from wsaccel.utf8validator import Utf8Validator
 
-    def _validate_utf8(utfbytes: Union[str, bytes]) -> bool:
-        result: bool = Utf8Validator().validate(utfbytes)[0]
-        return result
+    def _validate_utf8(utfbytes: Union[str, bytes, bytearray]) -> bool:
+        # validate() can accept an incomplete prefix for streaming. A complete
+        # text message or close reason must also end at a code point boundary.
+        valid, complete, _, _ = Utf8Validator().validate(utfbytes)
+        return valid and complete
 
 except ImportError:
     # UTF-8 validator
@@ -426,7 +428,7 @@ except ImportError:
 
         return state, codep
 
-    def _validate_utf8(utfbytes: Union[str, bytes]) -> bool:
+    def _validate_utf8(utfbytes: Union[str, bytes, bytearray]) -> bool:
         state = _UTF8_ACCEPT
         codep = 0
         for i in utfbytes:
@@ -434,10 +436,10 @@ except ImportError:
             if state == _UTF8_REJECT:
                 return False
 
-        return True
+        return state == _UTF8_ACCEPT
 
 
-def validate_utf8(utfbytes: Union[str, bytes]) -> bool:
+def validate_utf8(utfbytes: Union[str, bytes, bytearray]) -> bool:
     """
     validate utf8 byte string.
     utfbytes: utf byte string to check.
