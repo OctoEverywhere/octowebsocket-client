@@ -166,9 +166,11 @@ class WebSocket:
 
         self.connected = False
         self.close_frame: Optional[ABNF] = None
-        # True while close() waits for the peer's close frame, so a concurrent
-        # close() does not tear the socket down underneath it.
+        # OctoChange: only one caller owns close(). Writers decide which
+        # frames may go on the wire under the existing frame write lock.
+        self._close_owner = threading.Lock()
         self._closing = False
+        self._close_sent = False
         self.get_mask_key = get_mask_key
         # These buffer over the build-up of a single frame.
         self.frame_buffer = frame_buffer(self._recv_into, skip_utf8_validation)
@@ -336,6 +338,7 @@ class WebSocket:
         """
         if "timeout" in options:
             _validate_timeout(options["timeout"])
+        self._closing = self._close_sent = False
         self.sock_opt.timeout = options.get("timeout", self.sock_opt.timeout)
         self.sock, addrs = connect(
             url, self.sock_opt, proxy_info(**options), options.pop("socket", None)
@@ -462,8 +465,20 @@ class WebSocket:
             trace(f"++Sent raw: {repr(data)}")
             trace(f"++Sent decoded: {frame}")
         with self.lock:
+            # A queued sender may have formatted its frame before close() ran.
+            # Finish a write in progress, but never start another after CLOSE.
+            if frame.opcode == ABNF.OPCODE_CLOSE:
+                if self._close_sent:
+                    return 0
+                self._closing = self._close_sent = True
+            elif self._closing:
+                raise WebSocketConnectionClosedException("socket is closing")
             while data:
                 bytes_sent = self._send(data)
+                if not bytes_sent and self.sock is not None and self.sock.gettimeout() == 0:
+                    # Some nonblocking wrappers report would-block as zero.
+                    # Retrying in this loop would spin while holding the lock.
+                    raise WebSocketTimeoutException("send would block")
                 # OctoChange : Small optimization to avoid slicing data if all was consumed
                 if bytes_sent == length:
                     break
@@ -592,6 +607,7 @@ class WebSocket:
                     return self.cont_frame.extract(frame)
 
             elif frame.opcode == ABNF.OPCODE_CLOSE:
+                self.close_frame = frame
                 self.send_close()
                 return frame.opcode, frame
             elif frame.opcode == ABNF.OPCODE_PING:
@@ -633,8 +649,11 @@ class WebSocket:
 
         reason_bytes = _normalize_close_reason(reason)
 
-        self.connected = False
+        self._closing = True
+        # A racing close() must still participate in the handshake until the
+        # reply is on the wire. It must not close the descriptor under us.
         self.send(struct.pack("!H", status) + reason_bytes, ABNF.OPCODE_CLOSE)
+        self.connected = False
 
     def close(
         self,
@@ -655,17 +674,19 @@ class WebSocket:
             Timeout until receive a close frame.
             If None, it will wait forever until receive a close frame.
         """
-        if not self.connected:
-            # The peer already disconnected: free the socket (#1066). Leave it
-            # alone if another thread is mid-close; that thread shuts it down.
-            if not self._closing:
-                self.shutdown()
+        if not self._close_owner.acquire(blocking=False):
             return
-        if status < 0 or status >= ABNF.LENGTH_16:
-            raise ValueError("code is invalid range")
+        try:
+            if not self.connected:
+                self.shutdown()
+                return
+            if status < 0 or status >= ABNF.LENGTH_16:
+                raise ValueError("code is invalid range")
+            self._close_handshake(status, reason, timeout)
+        finally:
+            self._close_owner.release()
 
-        # Reset close_frame to avoid stale data from previous connections
-        self.close_frame = None
+    def _close_handshake(self, status, reason, timeout):
 
         self._closing = True
         try:
@@ -678,10 +699,12 @@ class WebSocket:
                 return
             sock_timeout = self.sock.gettimeout()
             self.sock.settimeout(timeout)
-            start_time = time.time()
-            while timeout is None or time.time() - start_time < timeout:
+            start_time = time.monotonic()
+            while self.close_frame is None and (
+                timeout is None or time.monotonic() - start_time < timeout
+            ):
                 try:
-                    frame = self.recv_frame()
+                    frame = self.frame_buffer.recv_frame(closing=True)
                     if frame.opcode != ABNF.OPCODE_CLOSE:
                         continue
                     # Store the peer's close frame for access by higher-level APIs
@@ -705,9 +728,7 @@ class WebSocket:
         except:
             pass
         finally:
-            self._closing = False
-
-        self.shutdown()
+            self.shutdown()
 
     def abort(self):
         """

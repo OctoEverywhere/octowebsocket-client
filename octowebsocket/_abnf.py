@@ -418,6 +418,7 @@ class frame_buffer:
         self.skip_utf8_validation = skip_utf8_validation
         # Set once the stream has lost frame sync; see _lose_sync().
         self.sync_error: Optional[str] = None
+        self.close_frame: Optional[ABNF] = None
         self.clear()
         self.lock = Lock()
 
@@ -487,8 +488,12 @@ class frame_buffer:
     def recv_mask(self) -> None:
         self.mask_value = self.recv_strict(4) if self.has_mask() else ""
 
-    def recv_frame(self) -> ABNF:
+    def recv_frame(self, *, closing: bool = False) -> ABNF:
         with self.lock:
+            # A reader already inside recv_frame can consume the CLOSE while
+            # the closing thread waits for this lock. Share that one reply.
+            if closing and self.close_frame is not None:
+                return self.close_frame
             if self.sync_error is not None:
                 raise WebSocketProtocolException(
                     f"Frame stream out of sync after an earlier error: {self.sync_error}"
@@ -524,6 +529,8 @@ class frame_buffer:
 
             frame = ABNF(fin, rsv1, rsv2, rsv3, opcode, has_mask, payload)
             frame.validate(self.skip_utf8_validation)
+            if frame.opcode == ABNF.OPCODE_CLOSE:
+                self.close_frame = frame
 
         return frame
 
